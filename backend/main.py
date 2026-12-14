@@ -71,6 +71,7 @@ class SignupRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+    role: Optional[str] = None
 
 
 class GoogleLoginRequest(BaseModel):
@@ -507,6 +508,15 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.email == req.email.lower().strip()).first()
     if not user or not verify_password(req.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    if req.role:
+        selected_role = req.role.strip().lower()
+        registered_role = (user.role or "").strip().lower()
+        if registered_role and selected_role != registered_role:
+            raise HTTPException(
+                status_code=403,
+                detail=f'This account was registered as "{registered_role}", not "{selected_role}". Please select "{registered_role}" to log in.',
+            )
 
     token = create_access_token({"user_id": user.id, "role": user.role})
     return {
