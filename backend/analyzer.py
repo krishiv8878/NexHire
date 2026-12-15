@@ -2,6 +2,7 @@ import json
 import os
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 import docx
@@ -11,7 +12,8 @@ from google import genai
 from google.genai.errors import ServerError
 from pydantic import BaseModel, Field
 
-load_dotenv()
+ENV_PATH = Path(__file__).resolve().parent / ".env"
+load_dotenv(ENV_PATH)
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 if not GEMINI_API_KEY:

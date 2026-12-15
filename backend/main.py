@@ -1,7 +1,6 @@
 import hashlib
 import hmac
 import os
-from pathlib import Path
 import shutil
 import smtplib
 import ssl
@@ -9,6 +8,7 @@ import traceback
 import uuid
 from datetime import timedelta
 from email.message import EmailMessage
+from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote
 
@@ -21,22 +21,38 @@ from google.oauth2 import id_token
 from pydantic import BaseModel, EmailStr
 from sqlalchemy.orm import Session
 
-from analyzer import (
-    evaluate_resume,
-    evaluate_resumes_batch,
-    extract_text_from_file,
-    generate_interview_questions,
-    sanitize_interview_questions,
-)
-from auth import create_access_token, decode_access_token, hash_password, verify_password
-from database import Base, engine, ensure_interview_questions_column, get_db
-from interview_questions import generate_jd_questions
-from models import ResumeScan, User
+BASE_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = BASE_DIR.parent
 
-ENV_PATH = Path(__file__).resolve().parent / ".env"
-load_dotenv(ENV_PATH)
+load_dotenv(BASE_DIR / ".env")
 
-FRONTEND_HTML = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
+try:
+    from backend.analyzer import (
+        evaluate_resume,
+        evaluate_resumes_batch,
+        extract_text_from_file,
+        generate_interview_questions,
+        sanitize_interview_questions,
+    )
+    from backend.auth import create_access_token, decode_access_token, hash_password, verify_password
+    from backend.database import Base, engine, ensure_interview_questions_column, get_db
+    from backend.interview_questions import generate_jd_questions
+    from backend.models import ResumeScan, User
+except ImportError:
+    from analyzer import (
+        evaluate_resume,
+        evaluate_resumes_batch,
+        extract_text_from_file,
+        generate_interview_questions,
+        sanitize_interview_questions,
+    )
+    from auth import create_access_token, decode_access_token, hash_password, verify_password
+    from database import Base, engine, ensure_interview_questions_column, get_db
+    from interview_questions import generate_jd_questions
+    from models import ResumeScan, User
+
+FRONTEND_HTML = PROJECT_ROOT / "frontend" / "index.html"
+
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 PASSWORD_RESET_EXPIRE_MINUTES = 30
 
@@ -45,7 +61,7 @@ USED_RESET_JTIS: set[str] = set()
 Base.metadata.create_all(bind=engine)
 ensure_interview_questions_column(engine)
 
-UPLOAD_DIR = "uploads/resumes"
+UPLOAD_DIR = str(BASE_DIR / "uploads" / "resumes")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt"}
@@ -229,7 +245,6 @@ def ensure_scan_has_questions(
                     if norm:
                         existing_norm[level].append(norm)
 
-    # Refresh if empty or if JD-specific questions haven't been merged yet
     jd_items: list[dict[str, str]] = []
     try:
         jd_items = generate_jd_questions(scan_record.jd_text or "")
@@ -1037,3 +1052,11 @@ def delete_all_history(
         cleanup_resume_file_if_unused(path, db)
 
     return {"message": "History deleted successfully", "deleted_count": deleted_count}
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    host = os.getenv("APP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    port = int(os.getenv("APP_PORT", "8000").strip() or "8000")
+    uvicorn.run(app, host=host, port=port, reload=False)
