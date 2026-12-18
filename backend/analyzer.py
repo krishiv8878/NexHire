@@ -1,633 +1,861 @@
+from __future__ import annotations
+
+import hashlib
 import json
 import os
 import re
-import time
+import unicodedata
 from pathlib import Path
-from typing import Any
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
-import docx
-import pymupdf
-from dotenv import load_dotenv
-from google import genai
-from google.genai.errors import ServerError
-from pydantic import BaseModel, Field
+RULESET_VERSION = "ats-deterministic-4.1.0"
+DEFAULT_UNMAPPED_LOG = Path(__file__).resolve().parent.parent / "logs" / "unmapped_skills.jsonl"
 
-ENV_PATH = Path(__file__).resolve().parent / ".env"
-load_dotenv(ENV_PATH)
+# ============================================================
+# RESUME / JD TEXT EXTRACTION (INCLUDING PDF TABLES)
+# ============================================================
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-if not GEMINI_API_KEY:
-    raise ValueError("GEMINI_API_KEY is missing in your .env file")
+def extract_text_from_file(file_path: str) -> str:
+    """Extract text from PDF, DOCX or TXT files (including PDF tables)."""
+    path = Path(file_path)
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+    if not path.exists():
+        raise FileNotFoundError(f"File not found: {file_path}")
 
-MODEL_CANDIDATES = [
-    "gemini-3.5-flash-lite",
-    "gemini-3.8-flash",
-]
+    suffix = path.suffix.lower()
+
+    if suffix == ".txt":
+        return path.read_text(encoding="utf-8", errors="ignore")
+
+    if suffix == ".pdf":
+        try:
+            import pdfplumber
+
+            parts: List[str] = []
+            with pdfplumber.open(str(path)) as pdf:
+                for page in pdf.pages:
+                    text = page.extract_text() or ""
+                    if text.strip():
+                        parts.append(text)
+                    for table in page.extract_tables() or []:
+                        for row in table or []:
+                            cells = [
+                                re.sub(r"\s+", " ", (c or "")).strip()
+                                for c in row
+                                if c and c.strip()
+                            ]
+                            if cells:
+                                parts.append(" | ".join(cells))
+            return "\n".join(parts)
+        except Exception:
+            try:
+                from pypdf import PdfReader
+
+                reader = PdfReader(str(path))
+                return "\n".join(page.extract_text() or "" for page in reader.pages)
+            except Exception as exc:
+                raise ValueError(f"Could not read PDF: {exc}") from exc
+
+    if suffix == ".docx":
+        try:
+            from docx import Document
+
+            doc = Document(str(path))
+            parts = [p.text for p in doc.paragraphs]
+
+            for table in doc.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        parts.append(cell.text)
+
+            return "\n".join(parts)
+        except Exception as exc:
+            raise ValueError(f"Could not read DOCX: {exc}") from exc
+
+    raise ValueError("Unsupported file type. Use PDF, DOCX or TXT.")
 
 
-class ATSResult(BaseModel):
-    candidate_name: str
-    job_title: str
-    match_score: int
-    matched_skills: list[str]
-    missing_skills: list[str]
-    experience_summary: str = Field(
-        description="Total years of professional work experience formatted strictly as a short number string like '0 years (Fresher)', '2 years', '3.5 years', or '5+ years'."
+def extract_candidate_name(text: str, filename: Optional[str] = None) -> str:
+    """Extract candidate name from resume header lines, falling back to filename."""
+    role_words = (
+        "resume", "curriculum vitae", "architect", "engineer", "developer",
+        "consultant", "manager", "lead", "analyst", "summary", "profile",
     )
-    ai_feedback: str
+    if text:
+        for raw_line in text.splitlines()[:10]:
+            line = re.sub(r"\s+", " ", raw_line.strip(" \t\r\n|•-–—"))
+            if not line or "@" in line or "http" in line.lower() or any(ch.isdigit() for ch in line):
+                continue
+            low = line.lower()
+            if any(k in low for k in role_words):
+                continue
+            if re.fullmatch(r"[A-Za-z][A-Za-z .'-]{1,60}", line) and 2 <= len(line.split()) <= 4:
+                return line.title()
+
+    if filename:
+        stem = os.path.splitext(os.path.basename(filename))[0]
+        stem = re.sub(r"[_\-]+", " ", stem)
+        stem = re.sub(
+            r"\b(resume|cv|azure|aws|gcp|cloud|architect|engineer|developer|sr|senior|jr|junior|lead)\b.*$",
+            "",
+            stem,
+            flags=re.IGNORECASE,
+        ).strip()
+        words = [w for w in stem.split() if re.fullmatch(r"[A-Za-z'-]{2,}", w)]
+        if 2 <= len(words) <= 3:
+            return " ".join(w.capitalize() for w in words)
+
+    return "Unknown Candidate"
 
 
-class BatchCandidateResult(BaseModel):
-    candidate_index: int = Field(default=1)
-    candidate_name: str = Field(default="Unknown Candidate")
-    job_title: str = Field(default="Target Role")
-    match_score: int = Field(default=0)
-    matched_skills: list[str] = Field(default_factory=list)
-    missing_skills: list[str] = Field(default_factory=list)
-    experience_summary: str = Field(
-        default="0 years (Fresher)",
-        description="Total years of professional work experience formatted strictly as a short number string like '0 years (Fresher)', '2 years', '3.5 years', or '5+ years'.",
+# ============================================================
+# CANONICAL SKILL CATALOGUE & ALIASES (VERSION-DEDUPLICATED)
+# ============================================================
+
+SKILL_ALIASES: Dict[str, List[str]] = {
+    # Programming Languages
+    "python": ["python", "python3", "python 3", "python 2", "py", "cpython", "pypy"],
+    "java": ["java", "core java", "jdk", "jre", "jvm", "openjdk", "java 8", "java 11", "java 17", "java 21"],
+    "javascript": ["javascript", "js", "ecmascript", "es5", "es6", "es2015", "es2015+", "es2020", "es2022", "esnext", "vanilla js"],
+    "typescript": ["typescript", "ts", "typescriptlang"],
+    "c": ["c language", "programming in c", "ansi c", "c99", "c11", "c17", "c23"],
+    "c++": ["c++", "cpp", "c plus plus", "cxx", "c++11", "c++14", "c++17", "c++20", "c++23"],
+    "c#": ["c#", "c sharp", "csharp", "cs"],
+    "f#": ["f#", "f sharp", "fsharp"],
+    "go": ["go", "golang", "go lang"],
+    "rust": ["rust", "rustlang", "cargo"],
+    "kotlin": ["kotlin", "kotlin multiplatform", "kmp", "kt"],
+    "swift": ["swift", "apple swift", "swift 5", "swift 6"],
+    "objective-c": ["objective-c", "objective c", "objc", "obj-c", "obj c"],
+    "php": ["php", "php7", "php8", "php 7", "php 8"],
+    "ruby": ["ruby", "rb", "ruby 3"],
+    "ruby on rails": ["ruby on rails", "rails", "ror"],
+    "scala": ["scala", "scala 2", "scala 3"],
+    "r": ["r programming", "r language", "rlang", "rstudio"],
+    "dart": ["dart", "dartlang"],
+    "flutter": ["flutter", "flutter sdk"],
+    "shell": ["bash", "shell scripting", "shell script", "zsh", "sh", "fish"],
+    "powershell": ["powershell", "pwsh", "posh", "ps1"],
+    "solidity": ["solidity", "sol"],
+    "matlab": ["matlab", "octave"],
+    "elixir": ["elixir", "ex"],
+    "erlang": ["erlang", "erl"],
+    "haskell": ["haskell", "ghc"],
+    "clojure": ["clojure", "clj", "clojurescript"],
+    "groovy": ["groovy", "apache groovy"],
+    "perl": ["perl", "perl 5"],
+    "lua": ["lua", "luajit"],
+
+    # Web, Frameworks, Bundlers & .NET (versioned variants map to canonical base)
+    "html": ["html", "html5", "xhtml"],
+    "css": ["css", "css3"],
+    "scss/sass": ["scss", "sass", "less", "stylus", "postcss"],
+    "tailwind css": ["tailwind", "tailwindcss", "tailwind css"],
+    "bootstrap": ["bootstrap", "bootstrap 4", "bootstrap 5"],
+    "react.js": [
+        "react", "react.js", "reactjs", "react js",
+        "react 16", "react 17", "react 18", "react 19", "react 20",
+    ],
+    "create react app": ["create react app", "cra", "create-react-app"],
+    "webpack": ["webpack", "webpack 5"],
+    "vite": ["vite", "vitejs", "rollup", "rollup.js", "esbuild", "swc", "turbopack", "babel"],
+    "react native": [
+        "react native", "react-native", "reactnative", "rn", "expo",
+        "react native 0.79.5", "0.79.5",
+    ],
+    "next.js": ["next.js", "nextjs", "next js", "next 13", "next 14", "next 15", "next 16"],
+    "node.js": ["node.js", "nodejs", "node js", "node", "node 18", "node 20", "node 22", "deno", "bun"],
+    "express.js": ["express", "express.js", "expressjs", "fastify", "koa", "hapi"],
+    "nestjs": ["nestjs", "nest.js", "nest"],
+    "angular": ["angular", "angularjs", "angular.js", "angular 16", "angular 17", "angular 18", "angular 19"],
+    "vue.js": ["vue", "vue.js", "vuejs", "vue 2", "vue 3", "nuxt", "nuxt.js", "nuxtjs", "nuxt 3"],
+    "svelte": ["svelte", "sveltekit", "svelte 4", "svelte 5"],
+    "django": ["django", "drf", "django rest framework"],
+    "flask": ["flask", "flask-restful"],
+    "fastapi": ["fastapi", "fast api", "starlette", "pydantic"],
+    "spring boot": ["spring boot", "springboot", "spring framework", "spring", "spring boot 2", "spring boot 3"],
+    ".net": [
+        ".net", "dotnet", "dot net", ".net core", ".net framework", ".net standard",
+        ".net 5", ".net 6", ".net 7", ".net 8", ".net 9", ".net 10",
+        "dotnet 8", "dot net 8",
+    ],
+    ".net maui": [".net maui", "maui", "xamarin", "xamarin.forms"],
+    "asp.net": ["asp.net", "asp net", "aspnet", "aspnet mvc", "webforms"],
+    "asp.net core": ["asp.net core", "asp net core", "aspnet core", ".net core web api", "minimal api"],
+    "entity framework": ["entity framework", "ef", "ef core", "entity framework core", "ado.net", "dapper"],
+
+    # Databases, Warehouses & Lakehouses
+    "sql": ["sql", "structured query language", "ansi sql", "standard sql"],
+    "mysql": ["mysql", "my sql", "mysql 8", "aurora mysql", "percona", "mariadb", "maria db"],
+    "postgresql": ["postgresql", "postgres", "psql", "pg", "postgres 15", "postgres 16", "postgres 17", "aurora postgresql", "pgvector"],
+    "sqlite": ["sqlite", "sqlite3"],
+    "mongodb": ["mongodb", "mongo db", "mongo", "documentdb", "atlas"],
+    "oracle database": ["oracle database", "oracle db", "oracle", "oracle 19c", "oracle 21c", "pl/sql", "plsql", "exadata"],
+    "redis": ["redis", "radis", "valkey", "elasticache", "redis cluster"],
+    "firebase": ["firebase", "firestore", "cloud firestore", "firebase auth", "supabase"],
+    "fcm": ["fcm", "firebase cloud messaging"],
+    "dynamodb": ["dynamodb", "dynamo db", "dynamo", "aws dynamodb"],
+    "cassandra": ["cassandra", "scylla", "scylladb"],
+    "microsoft sql server": [
+        "sql server", "microsoft sql server", "mssql", "ms sql", "ms sql server",
+        "t-sql", "tsql", "ms sql server 15", "sql server 15", "mssql 15",
+        "microsoft sql server 15", "sql server 2019", "sql server 2022",
+    ],
+    "bigquery": ["bigquery", "big query", "google bigquery", "bq"],
+    "snowflake": ["snowflake", "snowsql", "snowpark"],
+    "redshift": ["redshift", "amazon redshift"],
+    "databricks": ["databricks", "delta lake", "unity catalog"],
+    "elasticsearch": ["elasticsearch", "elastic", "opensearch", "elk", "elk stack"],
+    "clickhouse": ["clickhouse", "timescaledb", "influxdb"],
+    "neo4j": ["neo4j", "cypher"],
+    "duckdb": ["duckdb", "duck db"],
+
+    # Identity & Auth Protocols
+    "oauth 2.0": ["oauth 2.0", "oauth2", "oauth 2", "oauth"],
+    "oidc": ["oidc", "openid connect", "open id connect", "openid"],
+    "saml": ["saml", "saml 2.0", "saml2"],
+    "jwt": ["jwt", "json web token", "jwks"],
+
+    # Mobile Platforms & App Stores
+    "android": ["android", "android sdk", "android 14", "android 15", "android 16", "api 35", "android api 35", "jetpack", "jetpack compose"],
+    "ios": ["ios", "ipados", "ios sdk", "ios 26.2", "ios 26.2 sdk", "uikit", "swiftui", "xcode", "cocoapods", "spm"],
+    "app store": ["app store", "apple app store"],
+    "testflight": ["testflight"],
+    "google play": ["google play", "google play store", "play console"],
+
+    # Analytics, Tagging, Push & MarTech
+    "ga4": ["ga4", "google analytics 4", "gtag"],
+    "google analytics": ["google analytics", "ga"],
+    "google tag manager": ["google tag manager", "gtm", "data layer", "datalayer"],
+    "airship": ["airship", "airship notifications", "urban airship", "airship push"],
+    "braze": ["braze", "appboy"],
+    "onesignal": ["onesignal", "one signal"],
+    "clevertap": ["clevertap", "clever tap"],
+    "moengage": ["moengage"],
+    "iterable": ["iterable"],
+    "segment": ["segment", "twilio segment"],
+    "mixpanel": ["mixpanel"],
+    "amplitude": ["amplitude"],
+    "posthog": ["posthog"],
+    "appsflyer": ["appsflyer", "apps flyer"],
+    "adjust": ["adjust"],
+    "branch": ["branch.io", "branch metrics", "branch deep links"],
+    "hubspot": ["hubspot"],
+    "salesforce": ["salesforce", "sfdc"],
+    "onetrust": ["onetrust", "consent management"],
+
+    # Maps, Location & External APIs
+    "google maps api": [
+        "google maps api", "google maps", "maps sdk", "places api",
+        "geocoding api", "routes api", "directions api",
+    ],
+    "mapbox": ["mapbox", "mapbox gl"],
+    "stripe": ["stripe", "stripe api"],
+    "twilio": ["twilio", "twilio api"],
+
+    # AI / ML / Data Science
+    "pandas": ["pandas", "polars"],
+    "numpy": ["numpy", "scipy"],
+    "scikit-learn": ["scikit-learn", "scikit learn", "sklearn"],
+    "tensorflow": ["tensorflow", "tensor flow", "tf"],
+    "pytorch": ["pytorch", "torch", "lightning", "pytorch lightning"],
+    "keras": ["keras"],
+    "opencv": ["opencv", "open cv"],
+    "matplotlib": ["matplotlib"],
+    "seaborn": ["seaborn"],
+    "plotly": ["plotly"],
+    "xgboost": ["xgboost"],
+    "lightgbm": ["lightgbm"],
+    "catboost": ["catboost"],
+    "langchain": ["langchain", "langgraph", "llamaindex", "llama index"],
+    "hugging face": ["hugging face", "huggingface", "hf"],
+    "transformers": ["transformers", "hugging face transformers"],
+    "generative ai": ["generative ai", "gen ai", "genai"],
+    "large language models": ["large language models", "large language model", "llm", "llms"],
+    "natural language processing": ["natural language processing", "nlp"],
+    "computer vision": ["computer vision"],
+    "deep learning": ["deep learning"],
+    "machine learning": ["machine learning", "ml"],
+    "artificial intelligence": ["artificial intelligence", "ai"],
+    "neural networks": ["neural networks", "neural network"],
+    "regression": ["regression", "linear regression", "logistic regression"],
+    "classification": ["classification"],
+    "clustering": ["clustering"],
+    "recommendation systems": ["recommendation systems", "recommender systems"],
+    "machine learning operations": ["mlops", "machine learning operations", "mlflow", "kubeflow", "wandb"],
+
+    # Cloud, DevOps, Streaming & BI
+    "aws": ["aws", "amazon web services", "aws cloud"],
+    "aws ec2": ["aws ec2", "ec2", "amazon ec2"],
+    "azure": ["azure", "microsoft azure", "ms azure", "azure cloud"],
+    "azure devops": ["azure devops", "ado", "azdo", "azure pipelines"],
+    "event hub": ["event hub", "event hubs", "azure event hubs", "service bus"],
+    "event-driven integration": ["event-driven", "event driven", "event-driven integration"],
+    "google cloud": ["google cloud", "gcp", "google cloud platform"],
+    "ibm cloud": ["ibm cloud"],
+    "docker": ["docker", "dockerfile", "docker compose", "docker-compose", "podman"],
+    "kubernetes": ["kubernetes", "kubernates", "k8s", "aks", "eks", "gke", "helm"],
+    "jenkins": ["jenkins"],
+    "terraform": ["terraform", "opentofu", "tofu", "pulumi", "hcl"],
+    "ansible": ["ansible"],
+    "git": ["git"],
+    "github": ["github", "github actions"],
+    "gitlab": ["gitlab", "gitlab ci", "gitlab ci/cd"],
+    "linux": ["linux"],
+    "unix": ["unix"],
+    "ci/cd": ["ci/cd", "cicd", "ci cd", "continuous integration", "continuous delivery", "continuous deployment"],
+    "devops": ["devops", "development operations", "devsecops", "sre", "platform engineering"],
+    "microservices": ["microservices", "microservice architecture", "microservice"],
+    "rest api": ["rest api", "restful api", "rest apis", "web api", "rest", "restful"],
+    "graphql": ["graphql", "apollo", "trpc"],
+    "grpc": ["grpc", "protobuf"],
+    "postman": ["postman", "insomnia"],
+    "apache kafka": ["apache kafka", "kafka", "confluent", "rabbitmq"],
+    "apache spark": ["apache spark", "spark", "pyspark"],
+    "hadoop": ["hadoop", "hdfs", "yarn", "presto", "trino"],
+    "hive": ["hive"],
+    "airflow": ["airflow", "apache airflow", "dagster", "prefect"],
+    "dbt": ["dbt", "dbt core", "dbt cloud", "data build tool"],
+    "etl": ["etl", "extract transform load"],
+    "power bi": ["power bi", "powerbi"],
+    "tableau": ["tableau"],
+    "looker": ["looker", "looker studio", "google data studio"],
+    "excel": ["excel", "microsoft excel"],
+    "streamlit": ["streamlit"],
+    "jupyter": ["jupyter", "jupyter notebook"],
+    "google colab": ["google colab", "colab"],
+
+    # Practices & Core CS
+    "data structures and algorithms": [
+        "data structures and algorithms", "data structures", "algorithms", "dsa",
+    ],
+    "object-oriented programming": [
+        "object-oriented programming", "object oriented programming", "oop",
+    ],
+    "problem solving": ["problem solving", "problem-solving"],
+    "communication": ["communication", "communication skills"],
+    "teamwork": ["teamwork", "team work", "collaboration"],
+    "agile": ["agile", "agile methodology"],
+    "scrum": ["scrum"],
+    "unit testing": ["unit testing", "unit tests", "nunit", "junit", "jest", "vitest"],
+    "pytest": ["pytest"],
+    "selenium": ["selenium", "playwright", "cypress"],
+}
+
+# Adjacent/related skills (reported separately; NOT counted as exact matches or missing bloat)
+RELATED_SKILLS: Dict[str, List[str]] = {
+    ".net": ["c#", "asp.net", "asp.net core"],
+    "microsoft sql server": ["sql", "postgresql"],
+    "react.js": ["javascript", "typescript", "react native"],
+    "react native": ["react.js", "javascript"],
+    "ga4": ["google analytics"],
+    "oauth 2.0": ["azure", "oidc"],
+    "oidc": ["azure", "oauth 2.0"],
+    "event hub": ["azure"],
+    "aws ec2": ["aws"],
+    "postgresql": ["sql", "microsoft sql server"],
+}
+
+NEGATIVE_PAIRS: FrozenSet[Tuple[str, str]] = frozenset({
+    ("react native", "react.js"),
+    ("java", "javascript"),
+    ("javascript", "java"),
+    ("c#", "c"),
+    ("c++", "c"),
+})
+
+_STOP_CANDIDATES: FrozenSet[str] = frozenset({
+    "and", "or", "the", "for", "with", "from", "into", "your", "our", "role",
+    "team", "work", "experience", "years", "year", "skills", "required",
+    "preferred", "strong", "ability", "knowledge", "using", "based", "plus",
+    "must", "meet", "all", "every", "proposed", "candidate", "equivalent",
+})
+
+_VERSION_TAIL_RE = re.compile(
+    r"[\s._-]*v?\d+(?:\.\d+){0,3}(?:[-_ ]?(?:lts|ee|ce|pro|enterprise|beta|alpha|rc\d*))?$",
+    re.IGNORECASE,
+)
+
+
+def log_unmapped_skill(raw_skill: str, normalized_candidate: str, log_path: Path = DEFAULT_UNMAPPED_LOG) -> None:
+    """Append unmapped/future skills to logs/unmapped_skills.jsonl for catalog review."""
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        record = json.dumps({"raw": raw_skill, "normalized": normalized_candidate})
+        with log_path.open("a", encoding="utf-8") as f:
+            f.write(record + "\n")
+    except Exception:
+        pass
+
+
+# ============================================================
+# NORMALIZATION & BOUNDARY-SAFE MATCHING
+# ============================================================
+
+def _normalise_text(text: str) -> str:
+    text = unicodedata.normalize("NFKC", str(text or "")).lower()
+    replacements = (
+        ("c sharp", "c#"),
+        ("c plus plus", "c++"),
+        ("node js", "node.js"),
+        ("react js", "react.js"),
+        ("scikit learn", "scikit-learn"),
+        ("urban airship", "airship"),
+        ("airship notifications", "airship"),
+        ("kubernates", "kubernetes"),
+        ("radis", "redis"),
     )
-    ai_feedback: str = Field(default="")
+    for src, dst in replacements:
+        text = text.replace(src, dst)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
 
 
-class BatchATSResponse(BaseModel):
-    results: list[BatchCandidateResult] = Field(default_factory=list)
+def _alias_regex(term: str) -> re.Pattern[str]:
+    norm_term = _normalise_text(term)
+    escaped = re.escape(norm_term)
+    escaped = escaped.replace(r"\.", r"[.\s]?")
+    escaped = escaped.replace(r"\+", r"\+")
+    return re.compile(rf"(?<![a-z0-9]){escaped}(?![a-z0-9])", flags=re.IGNORECASE)
 
 
-class InterviewQuestionItem(BaseModel):
-    question: str = Field(
-        description="A specific, role- and resume-grounded interview question with no fixed cap and no generic filler."
-    )
-    why_ask: str = Field(
-        description="Short 'Why ask this?' note explaining what the recruiter learns from the candidate's answer."
-    )
+_COMPILED_ALIASES: List[Tuple[str, re.Pattern[str]]] = sorted(
+    [
+        (canonical, _alias_regex(alias))
+        for canonical, aliases in SKILL_ALIASES.items()
+        for alias in ([canonical] + list(aliases))
+    ],
+    key=lambda pair: len(pair[0]),
+    reverse=True,
+)
+
+_ALIAS_TO_CANONICAL: Dict[str, str] = {}
+for _canonical, _aliases in SKILL_ALIASES.items():
+    _ALIAS_TO_CANONICAL[_normalise_text(_canonical)] = _canonical
+    for _alias in _aliases:
+        _ALIAS_TO_CANONICAL[_normalise_text(_alias)] = _canonical
 
 
-class InterviewQuestionsSet(BaseModel):
-    basic: list[InterviewQuestionItem] = Field(default_factory=list)
-    intermediate: list[InterviewQuestionItem] = Field(default_factory=list)
-    advanced: list[InterviewQuestionItem] = Field(default_factory=list)
+def _contains_term(text: str, term: str) -> bool:
+    norm_text = _normalise_text(text)
+    norm_term = _normalise_text(term)
+    if not norm_text or not norm_term:
+        return False
+    return _alias_regex(norm_term).search(norm_text) is not None
 
 
-def _normalize_question_key(text: str) -> str:
-    cleaned = re.sub(r"[^a-z0-9\s]", " ", (text or "").lower())
-    tokens = [t for t in cleaned.split() if len(t) > 2]
-    return " ".join(tokens)
+def _canonical_skill(value: str, log_unmapped: bool = False) -> str:
+    cleaned = _normalise_text(value)
+    if not cleaned:
+        return ""
+    if cleaned in _ALIAS_TO_CANONICAL:
+        return _ALIAS_TO_CANONICAL[cleaned]
+
+    stripped = _VERSION_TAIL_RE.sub("", cleaned).strip()
+    if stripped in _ALIAS_TO_CANONICAL:
+        return _ALIAS_TO_CANONICAL[stripped]
+
+    compact = stripped.replace(" ", "")
+    if compact in _ALIAS_TO_CANONICAL:
+        return _ALIAS_TO_CANONICAL[compact]
+
+    if stripped.endswith("js") and len(stripped) > 3:
+        stem = stripped[:-2]
+        if stem in _ALIAS_TO_CANONICAL:
+            return _ALIAS_TO_CANONICAL[stem]
+
+    if log_unmapped and stripped and not stripped.endswith(" years experience"):
+        log_unmapped_skill(value.strip(), stripped)
+
+    return stripped or cleaned
 
 
-def _is_too_similar(candidate_key: str, seen_keys: list[str]) -> bool:
-    if not candidate_key:
+def _find_skills(text: str) -> List[str]:
+    norm_text = _normalise_text(text)
+    if not norm_text:
+        return []
+    found: List[str] = []
+    seen: Set[str] = set()
+    for canonical, pattern in _COMPILED_ALIASES:
+        if canonical in seen:
+            continue
+        if pattern.search(norm_text):
+            found.append(canonical)
+            seen.add(canonical)
+    return found
+
+
+_NOISE_OPEN_WORLD_TERMS: FrozenSet[str] = frozenset({
+    "api", "apis", "sdk", "sdks", "store", "flight", "play", "hub", "ec2",
+    "area technology api", "global experience api",
+})
+
+
+def _extract_open_world_jd_skills(jd_text: str) -> List[str]:
+    """Strict open-world fallback for SDKs/APIs/stores not in SKILL_ALIASES."""
+    candidates: List[str] = []
+    seen: Set[str] = set()
+
+    def _add(raw: str) -> None:
+        cleaned = re.sub(r"\s+", " ", str(raw or "").strip(" \t\r\n•*-–—:;,()[]"))
+        if not cleaned or len(cleaned) < 2 or len(cleaned) > 45:
+            return
+        if len(cleaned.split()) > 4 or re.search(
+            r"\b(must|should|able|experience|maintain|support|ensure|reduce|area|technology|global|platform)\b",
+            cleaned,
+            re.I,
+        ):
+            return
+        norm_cleaned = _normalise_text(cleaned)
+        if norm_cleaned in _NOISE_OPEN_WORLD_TERMS:
+            return
+        canon = _canonical_skill(cleaned)
+        if not canon or canon in _STOP_CANDIDATES or canon in _NOISE_OPEN_WORLD_TERMS:
+            return
+        key = canon if canon in SKILL_ALIASES else norm_cleaned
+        if key not in seen:
+            seen.add(key)
+            candidates.append(canon if canon in SKILL_ALIASES else cleaned)
+
+    for match in re.finditer(
+        r"\b(?:[A-Z][a-z0-9+#.-]*\s+){1,2}(?:API|SDK|Store|Flight|Play|Hub|EC2)\b",
+        str(jd_text or ""),
+    ):
+        _add(match.group(0))
+
+    return candidates
+
+
+def _reconcile_skills(
+    matched_skills: Optional[List[str]],
+    missing_skills: Optional[List[str]],
+) -> Tuple[List[str], List[str]]:
+    matched: List[str] = []
+    missing: List[str] = []
+    matched_keys: Set[str] = set()
+    missing_keys: Set[str] = set()
+
+    for item in matched_skills or []:
+        canon = _canonical_skill(str(item or ""))
+        if canon and canon not in matched_keys:
+            matched.append(canon)
+            matched_keys.add(canon)
+
+    for item in missing_skills or []:
+        canon = _canonical_skill(str(item or ""))
+        if canon and canon not in matched_keys and canon not in missing_keys:
+            missing.append(canon)
+            missing_keys.add(canon)
+
+    return sorted(matched), sorted(missing)
+
+
+# ============================================================
+# REQUIREMENT EXTRACTION & BUCKETED EVALUATION
+# ============================================================
+
+def _extract_requirements_bucketed(jd_text: str) -> Dict[str, List[str]]:
+    if not jd_text or not jd_text.strip():
+        raise ValueError("Job description is empty.")
+
+    jd_lower = _normalise_text(jd_text)
+
+    preferred_lines: List[str] = []
+    mandatory_lines: List[str] = []
+    for line in re.split(r"[\r\n]+", str(jd_text or "")):
+        norm_line = _normalise_text(line)
+        if not norm_line:
+            continue
+        pref_match = re.search(r"\bpreferred(?:\s+experience)?\s*[:\-]\s*(.+)", norm_line)
+        if pref_match:
+            preferred_lines.append(pref_match.group(1))
+            prefix = norm_line[: pref_match.start()].strip()
+            if prefix:
+                mandatory_lines.append(prefix)
+        else:
+            mandatory_lines.append(norm_line)
+
+    preferred_text = "\n".join(preferred_lines)
+    mandatory_text = "\n".join(mandatory_lines) if mandatory_lines else jd_lower
+
+    mandatory_skills = {_canonical_skill(s) or s for s in _find_skills(mandatory_text)}
+    preferred_skills = {
+        _canonical_skill(s) or s for s in _find_skills(preferred_text)
+    } - mandatory_skills
+
+    for item in _extract_open_world_jd_skills(jd_text):
+        canon = _canonical_skill(item)
+        if not canon:
+            continue
+        if preferred_text and _contains_term(preferred_text, canon) and not _contains_term(mandatory_text, canon):
+            preferred_skills.add(canon)
+        else:
+            mandatory_skills.add(canon)
+
+    other_reqs: List[str] = []
+    general_requirements = {
+        "bachelor's degree": ["bachelor's degree", "bachelors degree", "b.tech", "b.e."],
+        "master's degree": ["master's degree", "masters degree", "m.tech", "m.s."],
+    }
+    for canon, aliases in general_requirements.items():
+        if any(_contains_term(jd_lower, a) for a in aliases):
+            other_reqs.append(canon)
+
+    for value in re.findall(
+        r"\b(\d{1,2}\+?)\s*(?:years?|yrs?)\s+(?:of\s+)?(?:relevant\s+)?experience\b",
+        jd_lower,
+    ):
+        other_reqs.append(f"{value} years experience")
+
+    return {
+        "mandatory_skills": sorted(mandatory_skills),
+        "preferred_skills": sorted(preferred_skills),
+        "other_requirements": sorted(set(other_reqs)),
+    }
+
+
+def _requirement_evidence(requirement: str, resume_text: str) -> bool:
+    resume = _normalise_text(resume_text)
+    req_canon = _canonical_skill(requirement)
+
+    if req_canon in SKILL_ALIASES:
+        aliases = [req_canon] + SKILL_ALIASES[req_canon]
+        if not any(_contains_term(resume, alias) for alias in aliases):
+            return False
+        for target, blocker in NEGATIVE_PAIRS:
+            if req_canon == target:
+                blocker_aliases = [blocker] + SKILL_ALIASES.get(blocker, [])
+                if any(_contains_term(resume, b) for b in blocker_aliases) and not any(
+                    _contains_term(resume, a) for a in SKILL_ALIASES[req_canon]
+                ):
+                    return False
         return True
-    cand_tokens = set(candidate_key.split())
-    if not cand_tokens:
-        return True
 
-    for existing in seen_keys:
-        if candidate_key == existing or candidate_key in existing or existing in candidate_key:
-            return True
-        ex_tokens = set(existing.split())
-        overlap = len(cand_tokens & ex_tokens) / max(1, min(len(cand_tokens), len(ex_tokens)))
-        if overlap >= 0.78:
-            return True
-    return False
+    if req_canon == "bachelor's degree":
+        return any(
+            _contains_term(resume, t)
+            for t in [
+                "bachelor's degree", "bachelors degree", "b.tech", "b.e.",
+                "bsc", "b.sc", "master's degree", "masters degree", "m.sc", "m.ca",
+            ]
+        )
+
+    if req_canon.endswith(" years experience"):
+        m = re.search(r"(\d+)\+?", req_canon)
+        if not m:
+            return False
+        req_years = int(m.group(1))
+        found_years = [
+            int(y) for y in re.findall(r"\b(\d{1,2})\+?\s*(?:years?|yrs?)\b", resume)
+        ]
+        return any(y >= req_years for y in found_years)
+
+    return _contains_term(resume, req_canon)
 
 
-def sanitize_interview_questions(raw_data: Any) -> dict[str, list[dict[str, str]]]:
-    cleaned_set: dict[str, list[dict[str, str]]] = {
+def evaluate_skills_against_jd(
+    resume_text: str,
+    jd_text: str,
+) -> Tuple[List[str], List[str], List[str]]:
+    """Return matched, missing, and all skill requirements (strictly NO truncation)."""
+    buckets = _extract_requirements_bucketed(jd_text)
+    all_skills = sorted(
+        {
+            _canonical_skill(s) or s
+            for s in (set(buckets["mandatory_skills"]) | set(buckets["preferred_skills"]))
+        }
+    )
+
+    matched: List[str] = []
+    missing: List[str] = []
+    for skill in all_skills:
+        if _requirement_evidence(skill, resume_text):
+            matched.append(skill)
+        else:
+            _canonical_skill(skill, log_unmapped=True)
+            missing.append(skill)
+
+    matched, missing = _reconcile_skills(matched, missing)
+    all_set = set(all_skills)
+    missing_set = (set(missing) | (all_set - set(matched))) - set(matched)
+    missing = sorted(missing_set)
+
+    assert set(matched).isdisjoint(set(missing))
+    assert (set(matched) | set(missing)) == all_set
+    return matched, missing, all_skills
+
+
+def evaluate_resume(
+    resume_text: str,
+    jd_text: str,
+    filename: str = "resume",
+    threshold: int = 70,
+    **kwargs,
+) -> Dict[str, Any]:
+    if not isinstance(resume_text, str) or not resume_text.strip():
+        raise ValueError("Resume text is empty or could not be extracted.")
+    if not isinstance(jd_text, str) or not jd_text.strip():
+        raise ValueError("Job description is empty.")
+
+    threshold = max(0, min(100, int(threshold)))
+    candidate_name = extract_candidate_name(resume_text, filename)
+    buckets = _extract_requirements_bucketed(jd_text)
+    matched, missing, requirements = evaluate_skills_against_jd(resume_text, jd_text)
+
+    matched_set = set(matched)
+    missing_mandatory = [s for s in buckets["mandatory_skills"] if s not in matched_set]
+    missing_preferred = [s for s in buckets["preferred_skills"] if s not in matched_set]
+    all_missing = sorted((set(missing) | set(missing_mandatory) | set(missing_preferred)) - matched_set)
+
+    adjacent_matches: Dict[str, List[str]] = {}
+    for miss in all_missing:
+        related_sources = [
+            src
+            for src in RELATED_SKILLS.get(miss, [])
+            if _requirement_evidence(src, resume_text)
+        ]
+        if related_sources:
+            adjacent_matches[miss] = related_sources
+
+    total = len(requirements)
+    score = round((len(matched) / total) * 100, 2) if total else 0.0
+    status = "PASS" if score >= threshold else "REJECT"
+
+    payload_hash = hashlib.sha256(
+        f"{_normalise_text(jd_text)}<|>{_normalise_text(resume_text)}<|>{RULESET_VERSION}".encode(
+            "utf-8"
+        )
+    ).hexdigest()
+
+    return {
+        "filename": filename,
+        "candidate_name": candidate_name,
+        "match_score": score,
+        "threshold_used": threshold,
+        "status": status,
+        "matched_skills": matched,
+        "missing_skills": all_missing,
+        "missing_mandatory_skills": missing_mandatory,
+        "missing_preferred_skills": missing_preferred,
+        "adjacent_skills": adjacent_matches,
+        "other_requirements": buckets["other_requirements"],
+        "all_requirements": requirements,
+        "ruleset_version": RULESET_VERSION,
+        "input_hash": payload_hash,
+    }
+
+
+def evaluate_resumes_batch(
+    resumes: List[Any],
+    jd_text: str,
+    threshold: int = 70,
+    **kwargs,
+) -> List[Dict[str, Any]]:
+    results = []
+    for item in resumes or []:
+        if isinstance(item, dict):
+            text = (
+                item.get("resume_text")
+                or item.get("text")
+                or item.get("content")
+                or ""
+            )
+            filename = item.get("filename") or item.get("name") or "resume"
+        elif isinstance(item, (tuple, list)) and len(item) >= 2:
+            filename, text = item[0], item[1]
+        else:
+            continue
+        results.append(
+            evaluate_resume(str(text), jd_text, str(filename), threshold, **kwargs)
+        )
+    return results
+
+
+# ============================================================
+# INTERVIEW QUESTION COMPATIBILITY EXPORTS FOR main.py
+# ============================================================
+
+def sanitize_interview_questions(value: Any) -> Dict[str, List[Dict[str, str]]]:
+    if not isinstance(value, dict):
+        value = {}
+    output: Dict[str, List[Dict[str, str]]] = {
         "basic": [],
         "intermediate": [],
         "advanced": [],
     }
-    if not isinstance(raw_data, dict):
-        return cleaned_set
-
-    seen_keys: list[str] = []
-    for level in ("basic", "intermediate", "advanced"):
-        items = raw_data.get(level)
+    defaults = {"basic": "Easy", "intermediate": "Medium", "advanced": "Hard"}
+    for bucket, default_diff in defaults.items():
+        items = value.get(bucket, [])
         if not isinstance(items, list):
             continue
-        for entry in items:
-            if isinstance(entry, dict):
-                question = str(entry.get("question") or "").strip()
-                why_ask = str(entry.get("why_ask") or "").strip()
-            else:
-                question = str(entry or "").strip()
-                why_ask = ""
+        for item in items:
+            if isinstance(item, str):
+                q = item.strip()
+                if q:
+                    output[bucket].append({
+                        "question": q,
+                        "skill": "Role & Stack",
+                        "difficulty": default_diff,
+                        "why_ask": "Assesses practical readiness.",
+                    })
+            elif isinstance(item, dict):
+                q = str(item.get("question") or item.get("q") or "").strip()
+                if not q:
+                    continue
+                output[bucket].append({
+                    "question": q,
+                    "skill": str(item.get("skill") or item.get("topic") or "Role & Stack").strip()
+                    or "Role & Stack",
+                    "difficulty": str(item.get("difficulty") or default_diff).strip()
+                    or default_diff,
+                    "why_ask": str(item.get("why_ask") or "Assesses practical readiness.").strip(),
+                })
+    return output
 
-            if not question:
-                continue
 
-            norm_key = _normalize_question_key(question)
-            if _is_too_similar(norm_key, seen_keys):
-                continue
-
-            seen_keys.append(norm_key)
-            cleaned_set[level].append({
-                "question": question,
-                "why_ask": why_ask or "Checks how well the candidate's experience aligns with this role requirement.",
-            })
-
-    return cleaned_set
-
-
-def _fallback_interview_questions(resume_text: str, jd_text: str) -> dict[str, list[dict[str, str]]]:
-    """Generate rich dynamic concept, rationale, and resume-grounded fallback questions."""
-    combined = f"{jd_text or ''}\n{resume_text or ''}"
-    combined_lower = combined.lower()
-
-    is_ai_ml = bool(
-        re.search(
-            r"\b(ai|ml|machine learning|artificial intelligence|data science|deep learning|regression|classification|supervised|unsupervised|pandas|numpy|scikit-learn|sklearn|tensorflow|pytorch)\b",
-            combined_lower,
-        )
-    )
-
-    known_skills = [
-        "Python", "Machine Learning", "Deep Learning", "Pandas", "NumPy",
-        "Scikit-learn", "TensorFlow", "PyTorch", "SQL", "Linear Regression",
-        "JavaScript", "TypeScript", "React", "React.js", "Node.js",
-        "FastAPI", "Flask", "Django", "MySQL", "PostgreSQL", "MongoDB",
-        "Git", "GitHub", "Docker", "AWS", "Azure", "Google Cloud", "REST APIs",
-        "OOP", "Data Structures", "Algorithms", "HTML", "CSS",
-    ]
-    found_skills = [
-        s for s in known_skills
-        if re.search(rf"\b{re.escape(s)}\b", combined, flags=re.IGNORECASE)
-    ]
-
-    s1 = found_skills[0] if len(found_skills) >= 1 else ("Machine Learning" if is_ai_ml else "core role skills")
-    s2 = found_skills[1] if len(found_skills) >= 2 else ("Python" if is_ai_ml else "application workflows")
-    s3 = found_skills[2] if len(found_skills) >= 3 else ("SQL" if is_ai_ml else "system reliability")
-    s4 = found_skills[3] if len(found_skills) >= 4 else "testing and debugging"
-
-    first_line = next((ln.strip() for ln in (resume_text or "").splitlines() if ln.strip()), "your background")
-    candidate_ref = first_line[:60] if len(first_line) <= 60 else "your listed projects"
-
-    if is_ai_ml:
-        return sanitize_interview_questions({
-            "basic": [
-                {
-                    "question": "Why is Python used most widely for AI and ML compared to other languages like C++, Java, or R?",
-                    "why_ask": "Checks whether the candidate understands Python's ML/data ecosystem, readability, and rapid experimentation benefits.",
-                },
-                {
-                    "question": "What is supervised learning, and how does it differ from unsupervised learning?",
-                    "why_ask": "Verifies understanding of labeled vs. unlabeled data and core problem framing.",
-                },
-                {
-                    "question": "What is linear regression, and what are its key assumptions and limitations?",
-                    "why_ask": "Tests foundational modeling knowledge and awareness of when a linear model fits or breaks.",
-                },
-                {
-                    "question": f"How have you used {s1} or {s2} in {candidate_ref}?",
-                    "why_ask": "Connects core ML/data concepts to hands-on work in the candidate's resume.",
-                },
-            ],
-            "intermediate": [
-                {
-                    "question": "What is standardization in ML, when is it required, and why can unscaled features affect model training?",
-                    "why_ask": "Evaluates feature preprocessing knowledge for distance-, gradient-, or regularization-based models.",
-                },
-                {
-                    "question": "How do you split datasets, select evaluation metrics, and avoid data leakage or overfitting?",
-                    "why_ask": "Checks practical validation discipline beyond raw training accuracy.",
-                },
-                {
-                    "question": f"How would you handle missing values, noisy data, or class imbalance when working with {s2} and {s3}?",
-                    "why_ask": "Assesses practical data-cleaning judgment on realistic datasets.",
-                },
-                {
-                    "question": f"Walk through a project or workflow where you built or tuned a solution using {s1} and {s4}.",
-                    "why_ask": "Evaluates end-to-end execution and iterative improvement on a concrete task.",
-                },
-            ],
-            "advanced": [
-                {
-                    "question": "Suppose a deployed ML model performs well offline but degrades in production—how would you diagnose data drift, feature skew, or pipeline bugs?",
-                    "why_ask": "Tests production troubleshooting, monitoring awareness, and root-cause analysis.",
-                },
-                {
-                    "question": "When would you choose a simpler model like linear or logistic regression over a complex model or neural network, and why?",
-                    "why_ask": "Checks model-selection trade-offs around latency, interpretability, data volume, and maintenance.",
-                },
-                {
-                    "question": f"Looking at the role requirements versus {candidate_ref}, where are your biggest skill gaps and how would you close them quickly?",
-                    "why_ask": "Gauges self-awareness, learning speed, and readiness to ramp up on unfamiliar requirements.",
-                },
-            ],
-        })
-
-    return sanitize_interview_questions({
+def generate_interview_questions(
+    job_title: str,
+    matched_skills: List[str],
+    missing_skills: List[str],
+    resume_text: str = "",
+) -> Dict[str, List[Dict[str, str]]]:
+    matched = matched_skills or ["core role skills"]
+    missing = missing_skills or ["additional role requirements"]
+    return {
         "basic": [
             {
-                "question": f"Why is {s1} often chosen for this kind of work compared to alternative tools or approaches?",
-                "why_ask": "Checks understanding of why a technology fits the problem rather than treating it as a buzzword.",
+                "question": f"What is {matched[0]}, and where have you used it?",
+                "skill": matched[0],
+                "difficulty": "Easy",
+                "why_ask": "Checks baseline familiarity.",
             },
             {
-                "question": f"What are the core fundamentals of {s2} that someone needs to get right from day one?",
-                "why_ask": "Verifies foundational grasp of essential concepts required by the job description.",
-            },
-            {
-                "question": f"How did you use {s1} and {s2} in {candidate_ref}?",
-                "why_ask": "Connects core skills directly to what the candidate listed on their resume.",
-            },
-            {
-                "question": f"How would you explain {s3} and its purpose to a teammate who is new to it?",
-                "why_ask": "Tests clarity of explanation and conceptual confidence.",
+                "question": f"What are the core responsibilities of a {job_title}?",
+                "skill": "Role knowledge",
+                "difficulty": "Easy",
+                "why_ask": "Checks role alignment.",
             },
         ],
         "intermediate": [
             {
-                "question": f"Describe a real scenario where you combined {s1} and {s2}—what trade-offs did you make?",
-                "why_ask": "Evaluates practical decision-making and how the candidate weighs trade-offs.",
+                "question": f"Walk through a production issue you solved with {matched[0]}.",
+                "skill": matched[0],
+                "difficulty": "Medium",
+                "why_ask": "Checks hands-on debugging.",
             },
             {
-                "question": f"How do you structure, test, and validate your work with {s3} and {s4} before shipping?",
-                "why_ask": "Checks quality assurance habits, edge-case thinking, and reliability.",
-            },
-            {
-                "question": f"What common mistakes or pitfalls do developers run into with {s1}, and how do you avoid them?",
-                "why_ask": "Reveals hands-on experience beyond textbook tutorials.",
+                "question": f"How would you ramp up on {', '.join(missing[:3])}?",
+                "skill": missing[0],
+                "difficulty": "Medium",
+                "why_ask": "Checks gap closure plan.",
             },
         ],
         "advanced": [
             {
-                "question": f"If a system using {s1} or {s2} slows down or fails in production, how do you isolate the bottleneck and fix the root cause?",
-                "why_ask": "Tests deeper debugging methodology, systems thinking, and composure under pressure.",
-            },
-            {
-                "question": f"When scaling a solution built with {s2} and {s3}, what architectural or performance trade-offs become critical?",
-                "why_ask": "Assesses forward-looking design judgment as workload or data grows.",
-            },
-            {
-                "question": f"Looking at the job description versus {candidate_ref}, what is your biggest gap and how would you ramp up in your first 30–60 days?",
-                "why_ask": "Gauges self-awareness, adaptability, and onboarding readiness.",
+                "question": f"How would you design and scale a {job_title} system end-to-end?",
+                "skill": "Architecture & Scale",
+                "difficulty": "Hard",
+                "why_ask": "Checks system design trade-offs.",
             },
         ],
-    })
-
-
-def _parse_model_json(response: Any, schema_cls: type[BaseModel]) -> dict[str, Any]:
-    if getattr(response, "parsed", None) is not None:
-        parsed_obj = response.parsed
-        if hasattr(parsed_obj, "model_dump"):
-            return parsed_obj.model_dump()
-        if isinstance(parsed_obj, dict):
-            return parsed_obj
-
-    raw_text = (getattr(response, "text", None) or "").strip()
-    if not raw_text:
-        raise ValueError("Empty response text from Gemini model.")
-
-    if raw_text.startswith("```"):
-        raw_text = raw_text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-
-    parsed_dict = json.loads(raw_text)
-    validated = schema_cls.model_validate(parsed_dict)
-    return validated.model_dump()
-
-
-def generate_interview_questions(resume_text: str, jd_text: str) -> dict[str, list[dict[str, str]]]:
-    """Generate deduplicated basic, intermediate, and advanced interview questions with 'Why ask this?' notes.
-
-    Never raises: falls back to role/resume-grounded questions if generation or parsing fails.
-    """
-    empty_result: dict[str, list[dict[str, str]]] = {
-        "basic": [],
-        "intermediate": [],
-        "advanced": [],
     }
-    if not (resume_text or "").strip() or not (jd_text or "").strip():
-        return empty_result
-
-    prompt = f"""
-    You are an experienced technical and hiring recruiter preparing a thorough set of tailored interview questions
-    for a candidate based on BOTH the job description (JD) and the candidate's resume.
-
-    Organize questions into three difficulty levels:
-    - "basic": Core concepts, definitions, why a language/tool/approach is chosen over alternatives, and directly stated resume experience (aim for around 4–6 distinct questions when supported by the JD and resume).
-    - "intermediate": Practical application, data/workflow handling, comparisons/trade-offs (e.g., why or when to use a specific technique or concept), and project execution (aim for around 4–6 distinct questions when supported).
-    - "advanced": Deep problem-solving, design/modeling trade-offs, debugging production or edge-case issues, and closing role skill gaps (aim for around 3–5 distinct questions when supported).
-
-    Guidelines:
-    1. Generate a rich, well-rounded set of distinct questions across all three levels when the JD and resume provide enough topics—blending conceptual/"why/comparison" questions (such as why a tool or language is preferred over alternatives, or what key domain concepts mean and how they work) with questions grounded in the candidate's resume and JD.
-    2. Avoid weak, generic, or repetitive questions, and do NOT repeat or rephrase the same question across or within levels.
-    3. Every item MUST include both "question" and "why_ask" (a concise note explaining what the recruiter learns from the candidate's answer).
-    4. Ground questions in the role's domain, required skills, and the candidate's resume.
-    5. Never ask about protected or personal characteristics (such as age, marital status, religion, race, health, disability, pregnancy, or national origin) or make assumptions about the candidate.
-
-    JOB DESCRIPTION:
-    {jd_text}
-
-    RESUME:
-    {resume_text}
-    """
-
-    for model_name in MODEL_CANDIDATES:
-        for attempt in range(2):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config={
-                        "temperature": 0.2,
-                        "response_mime_type": "application/json",
-                        "response_schema": InterviewQuestionsSet,
-                    },
-                )
-                parsed_data = _parse_model_json(response, InterviewQuestionsSet)
-                sanitized = sanitize_interview_questions(parsed_data)
-                if sanitized["basic"] or sanitized["intermediate"] or sanitized["advanced"]:
-                    return sanitized
-                break
-            except ServerError as exc:
-                if exc.code == 503 and attempt == 0:
-                    time.sleep(1.0)
-                    continue
-                break
-            except Exception:
-                break
-
-    return _fallback_interview_questions(resume_text=resume_text, jd_text=jd_text)
-
-
-def extract_text_from_file(file_path: str) -> str:
-    lower_path = file_path.lower()
-    text = ""
-
-    if lower_path.endswith(".pdf"):
-        doc = pymupdf.open(file_path)
-        for page in doc:
-            text += page.get_text()
-        doc.close()
-    elif lower_path.endswith(".docx"):
-        doc = docx.Document(file_path)
-        for para in doc.paragraphs:
-            if para.text.strip():
-                text += para.text + "\n"
-    elif lower_path.endswith(".txt"):
-        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-            text = f.read()
-    else:
-        raise ValueError("Unsupported file type. Use PDF, DOCX, or TXT.")
-
-    return text.strip()
-
-
-def _fallback_single_evaluation(
-    resume_text: str,
-    jd_text: str,
-    pass_threshold: int = 70,
-    filename_hint: str = "",
-) -> dict:
-    jd_tokens = {
-        tok.lower()
-        for tok in re.findall(r"[A-Za-z][A-Za-z0-9+#.-]{1,}", jd_text or "")
-        if len(tok) > 2
-    }
-    resume_tokens = {
-        tok.lower()
-        for tok in re.findall(r"[A-Za-z][A-Za-z0-9+#.-]{1,}", resume_text or "")
-    }
-
-    stop_words = {
-        "with", "and", "the", "for", "are", "you", "your", "will", "have", "has",
-        "that", "this", "from", "role", "team", "work", "experience", "skills",
-        "required", "preferred", "strong", "ability", "knowledge", "using", "job",
-    }
-    key_terms = sorted(jd_tokens - stop_words)
-    matched = [t for t in key_terms if t in resume_tokens][:10]
-    missing = [t for t in key_terms if t not in resume_tokens][:10]
-
-    total = len(matched) + len(missing)
-    score = round((len(matched) / total) * 100) if total > 0 else 50
-    score = max(0, min(100, int(score)))
-    status = "PASS" if score >= pass_threshold else "REJECT"
-
-    first_line = next((line.strip() for line in (resume_text or "").splitlines() if line.strip()), "")
-    if filename_hint:
-        candidate_name = filename_hint.rsplit(".", 1)[0].replace("_", " ").strip() or "Candidate"
-    elif first_line and len(first_line) <= 70:
-        candidate_name = first_line
-    else:
-        candidate_name = "Candidate"
-
-    return {
-        "candidate_name": candidate_name,
-        "job_title": "Target Role",
-        "match_score": score,
-        "threshold_used": pass_threshold,
-        "matched_skills": matched,
-        "missing_skills": missing,
-        "experience_summary": "0 years (Fresher)",
-        "status": status,
-        "ai_feedback": "Completed screening using direct skill-keyword matching because the model endpoint was temporarily busy.",
-    }
-
-
-def evaluate_resume(resume_text: str, jd_text: str, pass_threshold: int = 70) -> dict:
-    prompt = f"""
-    You are an expert recruiter and ATS (Applicant Tracking System).
-    Compare the candidate's resume against the job description (JD).
-
-    Strict Rules for Skill Extraction:
-    1. Extract ONLY individual, atomic skills explicitly mentioned in the JD (for example, list "AWS", "Azure", and "Google Cloud" as separate items — NEVER group skills with slashes or parentheses like "Cloud platforms (AWS/Azure/GCP)").
-    2. Match equivalent or related skills consistently (for example, PostgreSQL or MySQL matches SQL; React.js matches React).
-    3. Do not include soft skills or generic phrases unless explicitly listed as required technical skills in the JD.
-    4. Keep skill names consistent in casing and phrasing (for example, "Python", "JavaScript", "HTML", "CSS", "React.js", "SQL", "MySQL", "REST APIs", "Git", "GitHub", "OOP", "Data Structures", "Flask").
-    5. For experience_summary, output ONLY total years of professional work experience as a short string like "0 years (Fresher)", "1 year", "2 years", or "5 years". Do NOT write a paragraph.
-    6. Give concise, helpful ai_feedback explaining the candidate's fit and what to improve.
-
-    JOB DESCRIPTION:
-    {jd_text}
-
-    RESUME:
-    {resume_text}
-    """
-
-    response = None
-
-    for model_name in MODEL_CANDIDATES:
-        for attempt in range(3):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config={
-                        "temperature": 0,
-                        "response_mime_type": "application/json",
-                        "response_schema": ATSResult,
-                    },
-                )
-                break
-            except ServerError as exc:
-                if exc.code == 503 and attempt < 2:
-                    time.sleep(1.2 * (attempt + 1))
-                    continue
-                response = None
-                break
-            except Exception:
-                response = None
-                break
-        if response is not None:
-            break
-
-    if response is None:
-        return _fallback_single_evaluation(
-            resume_text=resume_text,
-            jd_text=jd_text,
-            pass_threshold=pass_threshold,
-        )
-
-    try:
-        data = _parse_model_json(response, ATSResult)
-    except Exception:
-        return _fallback_single_evaluation(
-            resume_text=resume_text,
-            jd_text=jd_text,
-            pass_threshold=pass_threshold,
-        )
-
-    matched = data.get("matched_skills", [])
-    missing = data.get("missing_skills", [])
-    total_skills = len(matched) + len(missing)
-
-    if total_skills > 0:
-        score = round((len(matched) / total_skills) * 100)
-    else:
-        score = max(0, min(100, int(data.get("match_score", 0))))
-
-    score = max(0, min(100, int(score)))
-    data["match_score"] = score
-    data["threshold_used"] = pass_threshold
-    data["status"] = "PASS" if score >= pass_threshold else "REJECT"
-    return data
-
-
-def evaluate_resumes_batch(
-    resumes: list[dict],
-    jd_text: str,
-    pass_threshold: int = 70,
-) -> list[dict]:
-    """Evaluate all uploaded resumes together in a single combined pass with safe fallback."""
-    if not resumes:
-        return []
-
-    formatted_resumes = []
-    for idx, item in enumerate(resumes, start=1):
-        fname = item.get("filename") or f"Resume_{idx}"
-        r_text = (item.get("resume_text") or "")[:12000]
-        formatted_resumes.append(
-            f"=== CANDIDATE {idx} (File: {fname}) ===\n{r_text}"
-        )
-
-    prompt = f"""
-    You are an expert recruiter and ATS (Applicant Tracking System).
-    Evaluate ALL provided resumes together against the same job description (JD).
-    Return a result object in "results" for EVERY candidate from index 1 to {len(resumes)} with candidate_index set to 1..{len(resumes)}.
-
-    Strict Rules for Skill Extraction:
-    1. Extract ONLY individual, atomic skills explicitly mentioned in the JD (for example, list "AWS", "Azure", and "Google Cloud" as separate items — NEVER group skills with slashes or parentheses like "Cloud platforms (AWS/Azure/GCP)").
-    2. Match equivalent or related skills consistently (for example, PostgreSQL or MySQL matches SQL; React.js matches React).
-    3. Do not include soft skills or generic phrases unless explicitly listed as required technical skills in the JD.
-    4. Keep skill names consistent in casing and phrasing (for example, "Python", "JavaScript", "HTML", "CSS", "React.js", "SQL", "MySQL", "REST APIs", "Git", "GitHub", "OOP", "Data Structures", "Flask").
-    5. For experience_summary, output ONLY total years of professional work experience as a short string like "0 years (Fresher)", "1 year", "2 years", or "5 years". Do NOT write a paragraph.
-    6. Give concise, helpful ai_feedback explaining each candidate's fit and what to improve.
-
-    JOB DESCRIPTION:
-    {(jd_text or '')[:12000]}
-
-    ALL UPLOADED RESUMES TO EVALUATE TOGETHER:
-    {chr(10).join(formatted_resumes)}
-    """
-
-    response = None
-
-    for model_name in MODEL_CANDIDATES:
-        for attempt in range(3):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config={
-                        "temperature": 0,
-                        "response_mime_type": "application/json",
-                        "response_schema": BatchATSResponse,
-                    },
-                )
-                break
-            except ServerError as exc:
-                if exc.code == 503 and attempt < 2:
-                    time.sleep(1.2 * (attempt + 1))
-                    continue
-                response = None
-                break
-            except Exception:
-                response = None
-                break
-        if response is not None:
-            break
-
-    parsed_items: list[dict[str, Any]] = []
-    if response is not None:
-        try:
-            parsed_data = _parse_model_json(response, BatchATSResponse)
-            raw_list = parsed_data.get("results")
-            if isinstance(raw_list, list):
-                parsed_items = [x for x in raw_list if isinstance(x, dict)]
-        except Exception:
-            parsed_items = []
-
-    by_index: dict[int, dict[str, Any]] = {}
-    for item_obj in parsed_items:
-        try:
-            c_idx = int(item_obj.get("candidate_index", 0))
-        except (TypeError, ValueError):
-            c_idx = 0
-        if c_idx >= 1 and c_idx not in by_index:
-            by_index[c_idx] = item_obj
-
-    final_results: list[dict] = []
-    for idx, entry in enumerate(resumes, start=1):
-        r_text = entry.get("resume_text") or ""
-        fname = entry.get("filename") or ""
-        matched_obj = by_index.get(idx) or (
-            parsed_items[idx - 1] if idx - 1 < len(parsed_items) else None
-        )
-
-        if matched_obj:
-            matched_skills = matched_obj.get("matched_skills") or []
-            missing_skills = matched_obj.get("missing_skills") or []
-            total_skills = len(matched_skills) + len(missing_skills)
-            if total_skills > 0:
-                score = round((len(matched_skills) / total_skills) * 100)
-            else:
-                score = max(0, min(100, int(matched_obj.get("match_score", 0))))
-            score = max(0, min(100, int(score)))
-
-            final_results.append({
-                "candidate_name": (matched_obj.get("candidate_name") or "").strip()
-                or (fname.rsplit(".", 1)[0].replace("_", " ").strip() if fname else f"Candidate {idx}"),
-                "job_title": (matched_obj.get("job_title") or "Target Role").strip(),
-                "match_score": score,
-                "threshold_used": pass_threshold,
-                "matched_skills": matched_skills,
-                "missing_skills": missing_skills,
-                "experience_summary": (matched_obj.get("experience_summary") or "0 years (Fresher)").strip(),
-                "status": "PASS" if score >= pass_threshold else "REJECT",
-                "ai_feedback": (matched_obj.get("ai_feedback") or "").strip(),
-            })
-        else:
-            final_results.append(
-                _fallback_single_evaluation(
-                    resume_text=r_text,
-                    jd_text=jd_text,
-                    pass_threshold=pass_threshold,
-                    filename_hint=fname,
-                )
-            )
-
-    return final_results
