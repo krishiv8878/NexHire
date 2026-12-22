@@ -6,3 +6,6 @@ __pycache__/
 node_modules/
 
 logs/
+
+ATS_Project.zip
+resume_ats.db
