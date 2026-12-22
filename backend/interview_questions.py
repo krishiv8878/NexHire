@@ -4,19 +4,16 @@ import hashlib
 import re
 from typing import Dict, List, Optional, Pattern, Sequence, Set, Tuple
 
-RULESET_VERSION = "ats-deterministic-4.0.0"
+RULESET_VERSION = "ats-deterministic-6.3.0"
 
-# Tuple format: (skill_id, display_name, regex_patterns, preferred_patterns)
-# Only true skill/framework/platform tokens belong in regex_patterns;
-# ecosystem/OS/cloud terms stay out so iOS/Android/Spark/SAP don't trigger wrong languages.
 SKILL_PATTERNS: List[Tuple[str, str, List[str]]] = [
     ("python", "Python", [r"\bpython(?:\s*3(?:\.\d+)?)?\b", r"\bfastapi\b", r"\bdjango\b", r"\bflask\b"]),
-    ("javascript", "JavaScript", [r"\bjavascript\b", r"\bjs\b", r"\bes6\b", r"\becmascript\b"]),
-    ("typescript", "TypeScript", [r"\btypescript\b", r"\bts\b"]),
-    ("java", "Java", [r"\bjava\b(?!script)", r"\bspring\b", r"\bspring boot\b", r"\bjvm\b"]),
-    ("csharp", "C# / .NET", [r"c#", r"\bcsharp\b", r"\.net(?:\s*(?:core|framework|\d+))?\b", r"\bdotnet\b", r"\basp\.net\b", r"\bentity framework\b"]),
-    ("c", "C", [r"(?<![a-zA-Z0-9+#])c(?![a-zA-Z0-9+#])", r"\bembedded c\b", r"\bansi c\b"]),
-    ("cpp", "C++", [r"c\+\+", r"\bcpp\b", r"\bcmake\b", r"\bstl\b"]),
+    ("javascript", "JavaScript", [r"\bjavascript\b", r"\bes6\b", r"\becmascript\b"]),
+    ("typescript", "TypeScript", [r"\btypescript\b", r"\btsx\b"]),
+    ("java", "Java", [r"\bjava\b(?!script)", r"\bspring(?:\s+boot)?\b", r"\bjvm\b"]),
+    ("csharp", "C# / .NET", [r"(?<![a-zA-Z0-9_])c#(?![a-zA-Z0-9_])", r"\bcsharp\b", r"\.net(?:\s*(?:core|framework|\d+))?\b", r"\bdotnet\b", r"\basp\.net\b", r"\bentity framework\b"]),
+    ("c", "C", [r"(?<![a-zA-Z0-9_+#.])c(?:\s+(?:lang|language|compiler))?\b(?![a-zA-Z0-9_+#])", r"\bembedded\s+c\b", r"\bansi\s+c\b"]),
+    ("cpp", "C++", [r"(?<![a-zA-Z0-9_])c\+\+(?![a-zA-Z0-9_])", r"\bcpp\b", r"\bcmake\b", r"\bstl\b"]),
     ("go", "Go", [r"\bgolang\b", r"\bgo\s+(?:lang|modules|routine|sdk)\b"]),
     ("rust", "Rust", [r"\brust\b", r"\bcargo\b"]),
     ("swift", "Swift", [r"\bswift\b", r"\bswiftui\b", r"\bxcode\b"]),
@@ -32,8 +29,8 @@ SKILL_PATTERNS: List[Tuple[str, str, List[str]]] = [
     ("ruby", "Ruby", [r"\bruby\b", r"\brails\b", r"\bruby on rails\b"]),
     ("graphql", "GraphQL", [r"\bgraphql\b", r"\bapollo\b"]),
     ("ai_ml", "AI & Machine Learning", [
-        r"\bai\b", r"\bartificial intelligence\b", r"\bmachine learning\b", r"\bml\b",
-        r"\bdeep learning\b", r"\bnlp\b", r"\bllm\b", r"\bscikit-learn\b", r"\btensorflow\b", r"\bpytorch\b"
+        r"\bartificial intelligence\b", r"\bmachine learning\b",
+        r"\bdeep learning\b", r"\bnlp\b", r"\bllm\b", r"\bscikit-learn\b", r"\btensorflow\b", r"\bpytorch\b",
     ]),
     ("r", "R", [r"\br\s+(?:programming|language|studio)\b", r"\brstudio\b", r"\btidyverse\b", r"\bggplot2\b"]),
     ("julia", "Julia", [r"\bjulia\b"]),
@@ -43,14 +40,14 @@ SKILL_PATTERNS: List[Tuple[str, str, List[str]]] = [
     ("sql_server", "MS SQL Server", [r"\b(?:ms\s*)?sql\s*server\b", r"\bmssql\b"]),
     ("postgres", "PostgreSQL", [r"\bpostgresql\b", r"\bpostgres\b", r"\bpsql\b"]),
     ("mysql", "MySQL", [r"\bmysql\b"]),
-    ("bigquery", "BigQuery", [r"\bbig\s*query\b", r"\bgoogle bigquery\b", r"\bbq\b"]),
+    ("bigquery", "BigQuery", [r"\bbig\s*query\b", r"\bgoogle bigquery\b"]),
     ("firebase", "Firebase", [r"\bfirebase\b", r"\bfirestore\b", r"\bfcm\b"]),
     ("google_maps_api", "Google Maps API", [r"\bgoogle maps(?:\s+api)?\b", r"\bmaps sdk\b", r"\bplaces api\b", r"\bgeocoding api\b"]),
     ("ga4", "Google Analytics 4 (GA4)", [r"\bga4\b", r"\bgoogle analytics(?:\s+4)?\b", r"\bgtag\b"]),
     ("gtm", "Google Tag Manager", [r"\bgoogle tag manager\b", r"\bgtm\b", r"\bdata\s*layer\b"]),
     ("airship", "Airship Notifications", [r"\bairship(?:\s+notifications?)?\b", r"\burban airship\b"]),
     ("oauth_oidc_saml", "OAuth 2.0 / OIDC / SAML", [r"\boauth(?:\s*2(?:\.0)?)?\b", r"\boidc\b", r"\bopenid connect\b", r"\bsaml\b"]),
-    ("azure_devops", "Azure DevOps", [r"\bazure devops\b", r"\bado\b"]),
+    ("azure_devops", "Azure DevOps", [r"\bazure devops\b"]),
     ("event_hub", "Azure Event Hub", [r"\bevent\s*hubs?\b"]),
     ("aws_ec2", "AWS EC2", [r"\baws\s*ec2\b", r"\bec2\b"]),
     ("bash", "Bash / Shell", [r"\bbash\b", r"\bshell scripting\b", r"\bposix\b", r"\bzsh\b"]),
@@ -63,7 +60,7 @@ SKILL_PATTERNS: List[Tuple[str, str, List[str]]] = [
     ("erlang", "Erlang", [r"\berlang\b", r"\botp\b"]),
     ("scala", "Scala", [r"\bscala\b", r"\bakka\b"]),
     ("clojure", "Clojure", [r"\bclojure\b"]),
-    ("fsharp", "F#", [r"f#", r"\bfsharp\b"]),
+    ("fsharp", "F#", [r"(?<![a-zA-Z0-9_])f#(?![a-zA-Z0-9_])", r"\bfsharp\b"]),
     ("ocaml", "OCaml", [r"\bocaml\b"]),
     ("lisp", "Common Lisp / Scheme", [r"\bcommon lisp\b", r"\blisp\b", r"\bscheme\b", r"\bracket\b"]),
     ("prolog", "Prolog", [r"\bprolog\b"]),
@@ -76,7 +73,17 @@ SKILL_PATTERNS: List[Tuple[str, str, List[str]]] = [
     ("abap", "SAP ABAP", [r"\babap\b"]),
     ("fortran", "Fortran", [r"\bfortran\b"]),
     ("delphi", "Delphi / Pascal", [r"\bdelphi\b", r"\bobject pascal\b", r"\bpascal\b"]),
-    ("vbnet", "VB.NET", [r"\bvb\.net\b", r"\bvisual basic\b"]),
+    ("vbnet", "VB.NET", [r"\bvb\.?net\b", r"\bvisual basic\s*\.?net\b"]),
+    ("snowflake", "Snowflake", [r"\bsnowflake\b", r"\bsnowpark\b", r"\bsnowpipe\b"]),
+    ("databricks", "Databricks", [r"\bdatabricks\b", r"\bdelta lake\b", r"\bunity catalog\b"]),
+    ("spark", "Apache Spark", [r"\bapache spark\b", r"\bpyspark\b", r"\bspark\b"]),
+    ("kafka", "Apache Kafka", [r"\bapache kafka\b", r"\bkafka\b"]),
+    ("terraform", "Terraform / IaC", [r"\bterraform\b", r"\bbicep\b", r"\barm templates?\b", r"\bopentofu\b"]),
+    ("docker", "Docker", [r"\bdocker(?:\s+compose)?\b", r"\bdockerfile\b"]),
+    ("kubernetes", "Kubernetes", [r"\bkubernetes\b", r"\bk8s\b", r"\bhelm\b"]),
+    ("cloud", "Cloud (AWS / Azure / GCP)", [r"\baws\b", r"\bamazon web services\b", r"\bazure\b", r"\bgcp\b", r"\bgoogle cloud\b"]),
+    ("dbt", "dbt", [r"\bdbt\b", r"\bdata build tool\b"]),
+    ("airflow", "Airflow / Orchestration", [r"\bairflow\b", r"\bdagster\b", r"\bprefect\b"]),
 ]
 
 QUESTION_BANK: Dict[str, List[Dict[str, str]]] = {
@@ -139,6 +146,16 @@ QUESTION_BANK: Dict[str, List[Dict[str, str]]] = {
         {"difficulty": "Easy", "skill": "AI & Machine Learning", "question": "How do train/validation/test splits, leakage, and precision/recall differ in practice?"},
         {"difficulty": "Medium", "skill": "AI & Machine Learning", "question": "How do you ground LLM/RAG outputs, evaluate hallucinations, and control token latency?"},
         {"difficulty": "Hard", "skill": "AI & Machine Learning", "question": "How do you monitor drift, version prompts/models, and fall back deterministically in production?"},
+    ],
+    "docker": [
+        {"difficulty": "Easy", "skill": "Docker", "question": "How do images, containers, layers, and multi-stage builds differ in Docker?"},
+        {"difficulty": "Medium", "skill": "Docker", "question": "How do you keep Docker images small, non-root, and free of leaked secrets?"},
+        {"difficulty": "Hard", "skill": "Docker", "question": "How do you debug container networking, overlay DNS, and OOM-kills under burst traffic?"},
+    ],
+    "kubernetes": [
+        {"difficulty": "Easy", "skill": "Kubernetes", "question": "How do Pods, Deployments, Services, and Ingress resources interact in Kubernetes?"},
+        {"difficulty": "Medium", "skill": "Kubernetes", "question": "How do liveness/readiness probes, HPA, and PodDisruptionBudgets protect rolling updates?"},
+        {"difficulty": "Hard", "skill": "Kubernetes", "question": "How do you troubleshoot Control Plane throttling, CoreDNS latency, and noisy-neighbor eviction?"},
     ],
     "bash": [
         {"difficulty": "Easy", "skill": "Bash / Shell", "question": "What is the difference between `>` and `>>`, and how do pipes (`|`) and exit codes (`$?`) work in Bash?"},
@@ -267,6 +284,51 @@ _COMPILED_PATTERNS: List[Tuple[str, str, List[Pattern[str]]]] = [
     for key, label, pats in SKILL_PATTERNS
 ]
 
+_EXTRA_ALIASES: Dict[str, str] = {
+    "py": "python",
+    "js": "javascript",
+    "ts": "typescript",
+    "c#": "csharp",
+    ".net": "csharp",
+    "dotnet": "csharp",
+    "c++": "cpp",
+    "cpp": "cpp",
+    "golang": "go",
+    "reactjs": "react",
+    "react.js": "react",
+    "next.js": "react",
+    "nextjs": "react",
+    "react-native": "react_native",
+    "nodejs": "node",
+    "node.js": "node",
+    "mssql": "sql_server",
+    "sql server": "sql_server",
+    "postgres": "postgres",
+    "postgresql": "postgres",
+    "k8s": "kubernetes",
+    "docker": "docker",
+    "aws": "cloud",
+    "azure": "cloud",
+    "gcp": "cloud",
+    "google cloud": "cloud",
+    "oauth": "oauth_oidc_saml",
+    "oauth 2.0": "oauth_oidc_saml",
+    "oidc": "oauth_oidc_saml",
+    "saml": "oauth_oidc_saml",
+    "gtm": "gtm",
+    "ga4": "ga4",
+    "pwsh": "powershell",
+    "f#": "fsharp",
+    "vb.net": "vbnet",
+}
+
+_ALIAS_TO_KEY: Dict[str, str] = {}
+for _key, _label, _ in SKILL_PATTERNS:
+    _ALIAS_TO_KEY[_key.lower()] = _key
+    _ALIAS_TO_KEY[_label.lower()] = _key
+for _alias, _key in _EXTRA_ALIASES.items():
+    _ALIAS_TO_KEY[_alias.lower()] = _key
+
 
 def _normalize_difficulty(raw: str) -> str:
     val = str(raw or "").strip().lower()
@@ -279,10 +341,35 @@ def _normalize_difficulty(raw: str) -> str:
 
 def _split_jd_sections(job_description: str) -> Tuple[str, str]:
     text = str(job_description or "")
-    match = re.search(r"\bpreferred(?:\s+experience)?\s*[:\-]\s*(.+)", text, flags=re.IGNORECASE | re.DOTALL)
-    if not match:
+    stop_match = re.search(
+        r"^\s*(?:team,\s*culture|what you will be getting|benefits|perks|about us)\b",
+        text,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+    if stop_match:
+        text = text[: stop_match.start()]
+
+    preferred_chunks: List[str] = []
+    pattern = re.compile(
+        r"(?:^|\n)\s*(?:preferred|nice[\s-]?to[\s-]?have|bonus(?:\s+points)?|optional)"
+        r"(?:\s+(?:experience|qualifications|skills|requirements))?\s*[:\-]\s*(.+?)"
+        r"(?=\n\s*(?:requirements|responsibilities|qualifications|benefits|perks|about us)\s*[:\-]|\Z)",
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    last_end = 0
+    mandatory_parts: List[str] = []
+    for match in pattern.finditer(text):
+        mandatory_parts.append(text[last_end : match.start()])
+        preferred_chunks.append(match.group(1).strip())
+        last_end = match.end()
+
+    if not preferred_chunks:
         return text, ""
-    return text[: match.start()], match.group(1)
+
+    mandatory_parts.append(text[last_end:])
+    mandatory = "\n".join(part.strip() for part in mandatory_parts if part.strip()).strip()
+    return mandatory, "\n".join(preferred_chunks).strip()
 
 
 def _build_extended_skill_questions(skill_label: str) -> List[Dict[str, str]]:
@@ -291,34 +378,38 @@ def _build_extended_skill_questions(skill_label: str) -> List[Dict[str, str]]:
         {
             "difficulty": "Easy",
             "skill": skill_label,
+            "why_ask": f"Checks foundational familiarity with {skill_label} concepts.",
             "question": f"What are the core building blocks and standard conventions of {skill_label} that every developer should know?",
         },
         {
-            "difficulty": "Easy",
-            "skill": skill_label,
-            "question": f"Which built-in tools, package managers, or libraries do you rely on most when starting a {skill_label} project?",
-        },
-        {
             "difficulty": "Medium",
             "skill": skill_label,
+            "why_ask": f"Evaluates day-to-day engineering quality and testing habits in {skill_label}.",
             "question": f"How do you structure error handling, logging, and automated unit tests in a {skill_label} codebase?",
         },
         {
-            "difficulty": "Medium",
-            "skill": skill_label,
-            "question": f"What are the most common bugs or anti-patterns you encounter in {skill_label}, and how do you prevent them during code reviews?",
-        },
-        {
             "difficulty": "Hard",
-            "skill": "Architecture & Scale",
+            "skill": skill_label,
+            "why_ask": f"Tests production debugging, profiling, and scaling judgment for {skill_label}.",
             "question": f"How do you profile, diagnose performance bottlenecks, and scale a high-throughput {skill_label} service in production?",
         },
-        {
-            "difficulty": "Hard",
-            "skill": skill_label,
-            "question": f"Describe a complex architectural or concurrency trade-off you solved in {skill_label} and how you validated the fix.",
-        },
     ]
+
+
+def extract_canonical_skills(text: str) -> List[str]:
+    """Return deduplicated canonical skill labels detected in text."""
+    content = str(text or "")
+    if not content.strip():
+        return []
+    found: List[str] = []
+    seen: Set[str] = set()
+    for key, label, patterns in _COMPILED_PATTERNS:
+        if key in seen:
+            continue
+        if any(pat.search(content) is not None for pat in patterns):
+            seen.add(key)
+            found.append(label)
+    return found
 
 
 def jd_questions_fingerprint(job_description: str, ruleset_version: str = RULESET_VERSION) -> str:
@@ -330,10 +421,23 @@ def jd_questions_fingerprint(job_description: str, ruleset_version: str = RULESE
 def generate_jd_questions(
     job_description: str,
     prioritized_skills: Optional[Sequence[str]] = None,
+    *,
+    max_questions: Optional[int] = 30,
 ) -> List[Dict[str, str]]:
     """Stateless, deterministic round-robin question generator prioritizing mandatory JD skills."""
+    if max_questions is not None and max_questions <= 0:
+        return []
+
     mandatory_text, preferred_text = _split_jd_sections(job_description)
-    priority_set = {str(s or "").strip().lower() for s in (prioritized_skills or []) if str(s or "").strip()}
+    priority_keys: Set[str] = set()
+    for raw_skill in (prioritized_skills or []):
+        token = str(raw_skill or "").strip().lower()
+        if not token:
+            continue
+        priority_keys.add(token)
+        mapped = _ALIAS_TO_KEY.get(token)
+        if mapped:
+            priority_keys.add(mapped)
 
     matched_entries: List[Tuple[str, str, int]] = []
     seen_keys: Set[str] = set()
@@ -347,8 +451,7 @@ def generate_jd_questions(
             continue
 
         seen_keys.add(key)
-        # 0 = explicit priority/mandatory, 1 = mandatory only, 2 = preferred only
-        if key.lower() in priority_set or label.lower() in priority_set:
+        if key in priority_keys or label.lower() in priority_keys:
             tier = 0
         elif in_mandatory:
             tier = 1
@@ -384,12 +487,15 @@ def generate_jd_questions(
             seen_questions.add(dedupe_key)
 
             difficulty = _normalize_difficulty(str(item.get("difficulty") or ""))
-            skill_name = str(item.get("skill") or label).strip() or label
+            why_ask = str(item.get("why_ask") or "").strip() or (
+                f"Assesses {difficulty.lower()}-level readiness for {label}."
+            )
             entry = {
                 "difficulty": difficulty,
-                "skill": skill_name,
+                "skill": label,
                 "topic": label,
                 "priority": priority_tag,
+                "why_ask": why_ask,
                 "question": q_text,
             }
 
@@ -413,6 +519,8 @@ def generate_jd_questions(
                 if idx < len(pool):
                     ordered.append(pool[idx])
                     added = True
+                    if max_questions is not None and len(ordered) >= max_questions:
+                        return ordered
             if not added:
                 break
             idx += 1

@@ -285,7 +285,7 @@
         <div>
           <h2 class="text-lg font-bold text-slate-900">Tailored Interview Questions</h2>
           <p id="interviewQuestionsSubtitle" class="text-xs text-slate-500 mt-0.5">
-            Easy &rarr; Midum &rarr; Hard based on resume &amp; job description
+            Easy &rarr; Medium &rarr; Hard based on resume &amp; job description
           </p>
         </div>
 
@@ -294,8 +294,8 @@
             <button type="button" data-qdiff="EASY" onclick="setQuestionDifficultyFilter('EASY')" class="qdiff-btn px-2.5 py-1 rounded-md bg-white text-indigo-600 shadow-sm">
               Easy
             </button>
-            <button type="button" data-qdiff="MIDUM" onclick="setQuestionDifficultyFilter('MIDUM')" class="qdiff-btn px-2.5 py-1 rounded-md text-slate-600 hover:text-slate-900">
-              Midum
+            <button type="button" data-qdiff="MEDIUM" onclick="setQuestionDifficultyFilter('MEDIUM')" class="qdiff-btn px-2.5 py-1 rounded-md text-slate-600 hover:text-slate-900">
+              Medium
             </button>
             <button type="button" data-qdiff="HARD" onclick="setQuestionDifficultyFilter('HARD')" class="qdiff-btn px-2.5 py-1 rounded-md text-slate-600 hover:text-slate-900">
               Hard
@@ -501,10 +501,13 @@
   </main>
 
   <script>
-    const API_BASE = "http://127.0.0.1:8000";
+    const API_BASE = window.location.origin.startsWith("http")
+      ? window.location.origin
+      : "http://127.0.0.1:8001";
     const GOOGLE_CLIENT_ID = "8404566843-u5ho35vkgbka7i2g8o39te2lj2p504jt.apps.googleusercontent.com";
     const INITIAL_QUESTION_LIMIT = 8;
     const QUESTION_BATCH_SIZE = 8;
+    const VALID_TIERS = new Set(["strong", "medium", "weak"]);
 
     let authMode = "login";
     let jdMode = "text";
@@ -515,12 +518,13 @@
     let bulkTierCache = { strong: [], medium: [], weak: [] };
     let passwordResetToken = null;
     let resetRedirectTimer = null;
+    let copyButtonTimer = null;
     let activeInterviewQuestions = { basic: [], intermediate: [], advanced: [] };
     let activeInterviewCandidateData = null;
     let activeInterviewCandidateName = "";
     let visibleQuestionCount = INITIAL_QUESTION_LIMIT;
     let selectedQuestionDifficulty = "EASY";
-    let extraGeneratedQuestions = { EASY: [], MIDUM: [], HARD: [] };
+    let extraGeneratedQuestions = { EASY: [], MEDIUM: [], HARD: [] };
 
     function escapeHtml(value) {
       return String(value ?? "")
@@ -531,8 +535,96 @@
     }
 
     function escapeCsvCell(value) {
-      const str = String(value ?? "");
+      let str = String(value ?? "");
+      if (/^[=+\-@\t\r]/.test(str)) {
+        str = "'" + str;
+      }
       return `"${str.replace(/"/g, '""')}"`;
+    }
+
+    function safeNumber(value, fallback = 0) {
+      const n = Number(value);
+      return Number.isFinite(n) ? n : fallback;
+    }
+
+    function formatScanDate(isoValue) {
+      if (!isoValue) return "-";
+      const parsed = new Date(isoValue);
+      return Number.isNaN(parsed.getTime()) ? "-" : parsed.toLocaleDateString();
+    }
+
+    function normalizeDifficultyKey(value) {
+      const lower = String(value || "").trim().toLowerCase();
+      if (lower === "hard" || lower === "advanced") return "HARD";
+      if (lower === "medium" || lower === "midum" || lower === "intermediate") return "MEDIUM";
+      return "EASY";
+    }
+
+    function handleUnauthorized(message = "Your session has expired. Please log in again.") {
+      localStorage.removeItem("ats_token");
+      localStorage.removeItem("ats_user");
+      showLoginOnlyScreen();
+      const errBox = document.getElementById("authError");
+      if (errBox) {
+        errBox.innerText = message;
+        errBox.classList.remove("hidden");
+      }
+    }
+
+    function normalizeSkillChips(skills) {
+      const source = Array.isArray(skills) ? skills : [];
+      const out = [];
+      const seen = new Set();
+
+      const proseMarkers = new Set([
+        "stays", "stay", "compatible", "supportable", "across", "applications",
+        "systems", "remediation", "analyses", "analysis", "ensure", "ensuring",
+        "responsible", "ability", "familiarity", "notifications", "information",
+      ]);
+
+      function isNoisyChip(text) {
+        const low = text.toLowerCase().trim();
+        if (!low || low.length > 42) return true;
+        if (/[!?;:]/.test(low) || (low.endsWith(".") && low.split(/\s+/).length >= 2)) return true;
+        const words = low.match(/[a-z0-9+#.]+/g) || [];
+        if (!words.length || words.length > 4) return true;
+        if (words.some(w => proseMarkers.has(w))) return true;
+        return false;
+      }
+
+      function visit(entry) {
+        if (entry == null) return;
+        if (Array.isArray(entry)) {
+          entry.forEach(visit);
+          return;
+        }
+
+        let text = String(entry).trim();
+        if (!text) return;
+
+        if ((text.startsWith("[") && text.endsWith("]")) || (text.startsWith("(") && text.endsWith(")"))) {
+          try {
+            const parsed = JSON.parse(text.replace(/'/g, '"'));
+            if (Array.isArray(parsed)) {
+              parsed.forEach(visit);
+              return;
+            }
+          } catch {
+            text = text.slice(1, -1);
+          }
+        }
+
+        text = text.replace(/^[\s"'`\[\]()\-–—]+|[\s"'`\]()\-–—]+$/g, "").replace(/\s+/g, " ").trim();
+        if (!text || isNoisyChip(text)) return;
+
+        const key = text.toLowerCase().replace(/[^a-z0-9+#]+/g, "");
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        out.push(text);
+      }
+
+      source.forEach(visit);
+      return out;
     }
 
     function getCurrentUserRole() {
@@ -953,6 +1045,10 @@
           headers: { Authorization: `Bearer ${token}` },
           body: formData,
         });
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Scan failed");
 
@@ -992,7 +1088,7 @@
       const existingIdx = resultSlides.findIndex(
         item => (item.id && candidateObj.id && item.id === candidateObj.id) ||
                 ((item.candidate_name || "").toLowerCase() === (candidateObj.candidate_name || "").toLowerCase() &&
-                 Number(item.match_score) === Number(candidateObj.match_score))
+                 safeNumber(item.match_score, -1) === safeNumber(candidateObj.match_score, -1))
       );
 
       if (existingIdx >= 0) {
@@ -1020,7 +1116,8 @@
     }
 
     function inspectBulkTierCandidate(tierKey, index) {
-      const candidate = bulkTierCache[tierKey]?.[index];
+      const safeTier = VALID_TIERS.has(tierKey) ? tierKey : "weak";
+      const candidate = bulkTierCache[safeTier]?.[index];
       if (candidate) inspectCandidateInSlider(candidate);
     }
 
@@ -1079,17 +1176,18 @@
         pillsBar.innerHTML = resultSlides.map((item, idx) => {
           const active = idx === currentSlideIndex;
           const label = escapeHtml(item.candidate_name || item.filename || `Resume ${idx + 1}`);
+          const scoreLabel = escapeHtml(safeNumber(item.match_score, 0));
           return `
             <button
               type="button"
-              onclick="goToResultSlide(${idx})"
+              onclick="goToResultSlide(${Number(idx)})"
               class="px-2.5 py-1 rounded-full text-xs font-medium whitespace-nowrap transition ${
                 active
                   ? "bg-indigo-600 text-white"
                   : "bg-slate-100 text-slate-600 hover:bg-slate-200"
               }"
             >
-              ${idx + 1}. ${label} (${escapeHtml(item.match_score)}%)
+              ${idx + 1}. ${label} (${scoreLabel}%)
             </button>
           `;
         }).join("");
@@ -1100,25 +1198,32 @@
 
     function renderTierCards(containerId, tierKey, candidates, emptyText) {
       const container = document.getElementById(containerId);
+      if (!container) return;
+      const safeTier = VALID_TIERS.has(tierKey) ? tierKey : "weak";
+
       if (!candidates || !candidates.length) {
         container.innerHTML = `<p class="text-slate-400">${escapeHtml(emptyText)}</p>`;
         return;
       }
 
-      container.innerHTML = candidates.map((c, idx) => `
-        <div
-          onclick="inspectBulkTierCandidate('${tierKey}', ${idx})"
-          class="bg-white border border-slate-200 hover:border-indigo-400 rounded-lg p-3 space-y-1.5 shadow-sm cursor-pointer transition"
-        >
-          <div class="flex justify-between items-center gap-2">
-            <span class="font-bold text-slate-900 truncate">${escapeHtml(c.candidate_name)}</span>
-            <span class="font-bold text-indigo-600 shrink-0">${escapeHtml(c.match_score)}%</span>
+      container.innerHTML = candidates.map((c, idx) => {
+        const matchedText = normalizeSkillChips(c.matched_skills).join(", ") || "None";
+        const missingText = normalizeSkillChips(c.missing_skills).join(", ") || "None";
+        return `
+          <div
+            onclick="inspectBulkTierCandidate('${safeTier}', ${Number(idx)})"
+            class="bg-white border border-slate-200 hover:border-indigo-400 rounded-lg p-3 space-y-1.5 shadow-sm cursor-pointer transition"
+          >
+            <div class="flex justify-between items-center gap-2">
+              <span class="font-bold text-slate-900 truncate">${escapeHtml(c.candidate_name)}</span>
+              <span class="font-bold text-indigo-600 shrink-0">${escapeHtml(safeNumber(c.match_score, 0))}%</span>
+            </div>
+            <p class="text-slate-500 truncate">${escapeHtml(c.job_title)} · ${escapeHtml(c.experience_summary || "N/A")}</p>
+            <p class="text-emerald-700 truncate"><strong>Matched:</strong> ${escapeHtml(matchedText)}</p>
+            <p class="text-rose-700 truncate"><strong>Missing:</strong> ${escapeHtml(missingText)}</p>
           </div>
-          <p class="text-slate-500 truncate">${escapeHtml(c.job_title)} · ${escapeHtml(c.experience_summary || "N/A")}</p>
-          <p class="text-emerald-700 truncate"><strong>Matched:</strong> ${escapeHtml((c.matched_skills || []).join(", ") || "None")}</p>
-          <p class="text-rose-700 truncate"><strong>Missing:</strong> ${escapeHtml((c.missing_skills || []).join(", ") || "None")}</p>
-        </div>
-      `).join("");
+        `;
+      }).join("");
     }
 
     function renderBulkResults(data) {
@@ -1128,8 +1233,8 @@
         weak: Array.isArray(data.weak) ? data.weak : [],
       };
 
-      const threshold = data.pass_threshold ?? 70;
-      const medFloor = data.medium_floor ?? Math.max(0, threshold - 20);
+      const threshold = safeNumber(data.pass_threshold, 70);
+      const medFloor = safeNumber(data.medium_floor, Math.max(0, threshold - 20));
 
       document.getElementById("bulkTierLegend").innerText =
         `Strong: >= ${threshold}% · Medium: ${medFloor}%–${threshold - 1}% · Weak: < ${medFloor}% (Click any card to view in slider)`;
@@ -1171,13 +1276,14 @@
           if (item && typeof item === "object") {
             const q = String(item.question || item.q || "").trim();
             if (!q) return null;
-            const rawDiff = String(item.difficulty || defaultLevelLabel || "").trim();
+            const diffKey = normalizeDifficultyKey(item.difficulty || defaultLevelLabel);
+            const diffLabel = diffKey === "HARD" ? "Hard" : diffKey === "MEDIUM" ? "Medium" : "Easy";
             const skill = String(item.skill || item.topic || "Role & Stack").trim() || "Role & Stack";
             const why = String(item.why_ask || "").trim() || "Assesses practical readiness for this role.";
             return {
               question: q,
               skill,
-              difficulty: rawDiff || defaultLevelLabel,
+              difficulty: diffLabel,
               why_ask: why,
             };
           }
@@ -1190,8 +1296,8 @@
       const name = candidateData?.candidate_name || "this candidate";
       const role = candidateData?.job_title || "this role";
       const exp = candidateData?.experience_summary || "listed background";
-      const matched = Array.isArray(candidateData?.matched_skills) ? candidateData.matched_skills : [];
-      const missing = Array.isArray(candidateData?.missing_skills) ? candidateData.missing_skills : [];
+      const matched = normalizeSkillChips(candidateData?.matched_skills);
+      const missing = normalizeSkillChips(candidateData?.missing_skills);
 
       const textSignal = `${role} ${matched.join(" ")} ${missing.join(" ")}`.toLowerCase();
       const isAiMl = /\b(ai|ml|machine learning|artificial intelligence|data science|deep learning|regression|classification|supervised|unsupervised|pandas|numpy|scikit-learn|tensorflow|pytorch)\b/.test(textSignal);
@@ -1233,19 +1339,19 @@
             {
               question: "What is standardization in ML, when is it required, and why can unscaled features affect models?",
               skill: "AI & ML",
-              difficulty: "Midum",
+              difficulty: "Medium",
               why_ask: "Evaluates preprocessing knowledge for distance-, gradient-, or regularization-based models.",
             },
             {
               question: "How do you split data, choose evaluation metrics, and prevent overfitting or data leakage?",
               skill: "AI & ML",
-              difficulty: "Midum",
+              difficulty: "Medium",
               why_ask: "Checks practical model-validation habits beyond training accuracy.",
             },
             {
               question: `How did ${name} approach ${tertiaryMatched} or data preparation when working with ${secondaryMatched}?`,
               skill: secondaryMatched,
-              difficulty: "Midum",
+              difficulty: "Medium",
               why_ask: "Assesses practical data-handling and workflow execution on real tasks.",
             },
           ],
@@ -1303,19 +1409,19 @@
           {
             question: `Describe a task where you combined ${primaryMatched} and ${secondaryMatched}—what trade-offs did you weigh?`,
             skill: `${primaryMatched} & ${secondaryMatched}`,
-            difficulty: "Midum",
+            difficulty: "Medium",
             why_ask: "Evaluates practical execution and decision-making trade-offs on real deliverables.",
           },
           {
             question: `How do you verify accuracy, quality, and edge cases when working with ${primaryMatched} and ${tertiaryMatched}?`,
             skill: primaryMatched,
-            difficulty: "Midum",
+            difficulty: "Medium",
             why_ask: "Assesses testing habits, attention to detail, and reliability in daily work.",
           },
           {
             question: `What common pitfalls come up with ${secondaryMatched}, and how do you avoid them?`,
             skill: secondaryMatched,
-            difficulty: "Midum",
+            difficulty: "Medium",
             why_ask: "Reveals practical experience beyond basic usage.",
           },
         ],
@@ -1347,14 +1453,13 @@
       const name = candidateData.candidate_name || activeInterviewCandidateName || "this candidate";
       const role = candidateData.job_title || "this role";
       const exp = candidateData.experience_summary || "listed background";
-      const matched = Array.isArray(candidateData.matched_skills) && candidateData.matched_skills.length
-        ? candidateData.matched_skills
-        : ["core role skills", "day-to-day workflows", "problem solving"];
-      const missing = Array.isArray(candidateData.missing_skills) && candidateData.missing_skills.length
-        ? candidateData.missing_skills
-        : ["additional role requirements"];
+      const cleanMatched = normalizeSkillChips(candidateData.matched_skills);
+      const cleanMissing = normalizeSkillChips(candidateData.missing_skills);
+      const matched = cleanMatched.length ? cleanMatched : ["core role skills", "day-to-day workflows", "problem solving"];
+      const missing = cleanMissing.length ? cleanMissing : ["additional role requirements"];
 
-      const diffLabel = filterVal === "HARD" ? "Hard" : filterVal === "MIDUM" ? "Midum" : "Easy";
+      const diffKey = normalizeDifficultyKey(filterVal);
+      const diffLabel = diffKey === "HARD" ? "Hard" : diffKey === "MEDIUM" ? "Medium" : "Easy";
       const generated = [];
       let attempt = 1;
 
@@ -1368,7 +1473,7 @@
         let whyAsk = "";
         let topicSkill = skillA;
 
-        if (filterVal === "EASY") {
+        if (diffKey === "EASY") {
           const templates = [
             {
               q: `In plain terms, how would you explain ${skillA} (#${scenarioNum}) to a teammate new to ${role}?`,
@@ -1390,7 +1495,7 @@
           const chosen = templates[(attempt - 1) % templates.length];
           questionText = chosen.q;
           whyAsk = chosen.why;
-        } else if (filterVal === "MIDUM") {
+        } else if (diffKey === "MEDIUM") {
           const templates = [
             {
               q: `How do you balance speed vs. thoroughness when delivering work using ${skillA} and ${skillB} for ${role} (scenario #${scenarioNum})?`,
@@ -1461,7 +1566,7 @@
 
       const buckets = [
         { items: qObj.basic || [], fallbackDiff: "Easy" },
-        { items: qObj.intermediate || [], fallbackDiff: "Midum" },
+        { items: qObj.intermediate || [], fallbackDiff: "Medium" },
         { items: qObj.advanced || [], fallbackDiff: "Hard" },
       ];
 
@@ -1473,13 +1578,8 @@
           if (seen.has(key)) continue;
           seen.add(key);
 
-          const rawDiffLower = String(item.difficulty || bucket.fallbackDiff).toLowerCase();
-          const normalizedDiffLabel =
-            rawDiffLower === "hard" || rawDiffLower === "advanced"
-              ? "Hard"
-              : rawDiffLower === "intermediate" || rawDiffLower === "medium" || rawDiffLower === "midum"
-                ? "Midum"
-                : "Easy";
+          const diffKey = normalizeDifficultyKey(item.difficulty || bucket.fallbackDiff);
+          const normalizedDiffLabel = diffKey === "HARD" ? "Hard" : diffKey === "MEDIUM" ? "Medium" : "Easy";
 
           combined.push({
             question: qText,
@@ -1490,7 +1590,7 @@
         }
       }
 
-      for (const bucketKey of ["EASY", "MIDUM", "HARD"]) {
+      for (const bucketKey of ["EASY", "MEDIUM", "HARD"]) {
         for (const extraItem of (extraGeneratedQuestions[bucketKey] || [])) {
           const qText = String(extraItem.question || "").trim();
           if (!qText) continue;
@@ -1505,17 +1605,7 @@
     }
 
     function matchesQuestionDifficultyFilter(item, filterVal) {
-      const diffLower = String(item.difficulty || "").toLowerCase();
-      if (filterVal === "EASY") {
-        return diffLower === "easy" || diffLower === "basic";
-      }
-      if (filterVal === "MIDUM") {
-        return diffLower === "midum" || diffLower === "medium" || diffLower === "intermediate";
-      }
-      if (filterVal === "HARD") {
-        return diffLower === "hard" || diffLower === "advanced";
-      }
-      return true;
+      return normalizeDifficultyKey(item.difficulty) === normalizeDifficultyKey(filterVal);
     }
 
     function renderInterviewQuestionsList() {
@@ -1546,12 +1636,10 @@
       const visible = filtered.slice(0, effectiveCount);
 
       listEl.innerHTML = visible.map((entry, idx) => {
-        const diffLower = String(entry.difficulty || "").toLowerCase();
-        const isHard = diffLower === "hard" || diffLower === "advanced";
-        const isMidum = diffLower === "midum" || diffLower === "medium" || diffLower === "intermediate";
-        const badgeStyle = isHard
+        const diffKey = normalizeDifficultyKey(entry.difficulty);
+        const badgeStyle = diffKey === "HARD"
           ? "bg-rose-100 text-rose-800 border border-rose-200"
-          : isMidum
+          : diffKey === "MEDIUM"
             ? "bg-amber-100 text-amber-800 border border-amber-200"
             : "bg-emerald-100 text-emerald-800 border border-emerald-200";
 
@@ -1581,7 +1669,7 @@
       }
 
       document.querySelectorAll(".qdiff-btn").forEach(btn => {
-        const active = btn.dataset.qdiff === selectedQuestionDifficulty;
+        const active = normalizeDifficultyKey(btn.dataset.qdiff) === normalizeDifficultyKey(selectedQuestionDifficulty);
         btn.className = active
           ? "qdiff-btn px-2.5 py-1 rounded-md bg-white text-indigo-600 shadow-sm"
           : "qdiff-btn px-2.5 py-1 rounded-md text-slate-600 hover:text-slate-900";
@@ -1596,16 +1684,12 @@
       );
 
       if (targetCount > filtered.length) {
+        const bucketKey = normalizeDifficultyKey(selectedQuestionDifficulty);
         const existingKeys = new Set(
-          allOrdered.map(item => String(item.question || "").trim().toLowerCase())
+          filtered.map(item => String(item.question || "").trim().toLowerCase())
         );
         const needed = targetCount - filtered.length;
-        const bucketKey = selectedQuestionDifficulty === "HARD"
-          ? "HARD"
-          : selectedQuestionDifficulty === "MIDUM"
-            ? "MIDUM"
-            : "EASY";
-        const newItems = generateExtraQuestionsForDifficulty(selectedQuestionDifficulty, needed, existingKeys);
+        const newItems = generateExtraQuestionsForDifficulty(bucketKey, needed, existingKeys);
         extraGeneratedQuestions[bucketKey] = [
           ...(extraGeneratedQuestions[bucketKey] || []),
           ...newItems,
@@ -1622,7 +1706,7 @@
     }
 
     function setQuestionDifficultyFilter(filterVal) {
-      selectedQuestionDifficulty = filterVal;
+      selectedQuestionDifficulty = normalizeDifficultyKey(filterVal);
       visibleQuestionCount = INITIAL_QUESTION_LIMIT;
       renderInterviewQuestionsList();
     }
@@ -1640,20 +1724,24 @@
         activeInterviewCandidateName = "";
         visibleQuestionCount = INITIAL_QUESTION_LIMIT;
         selectedQuestionDifficulty = "EASY";
-        extraGeneratedQuestions = { EASY: [], MIDUM: [], HARD: [] };
+        extraGeneratedQuestions = { EASY: [], MEDIUM: [], HARD: [] };
         return;
       }
 
       section.classList.remove("hidden");
+      if (copyButtonTimer) {
+        clearTimeout(copyButtonTimer);
+        copyButtonTimer = null;
+      }
       if (copyBtn) copyBtn.innerText = "Copy Questions";
       visibleQuestionCount = INITIAL_QUESTION_LIMIT;
       selectedQuestionDifficulty = "EASY";
-      extraGeneratedQuestions = { EASY: [], MIDUM: [], HARD: [] };
+      extraGeneratedQuestions = { EASY: [], MEDIUM: [], HARD: [] };
 
       const candidateName = data.candidate_name || data.filename || "Candidate";
       const roleTitle = data.job_title || "Target Role";
       if (subtitle) {
-        subtitle.innerText = `For ${candidateName} (${roleTitle}) · Easy → Midum → Hard based on resume & job description`;
+        subtitle.innerText = `For ${candidateName} (${roleTitle}) · Easy → Medium → Hard based on resume & job description`;
       }
 
       const rawQ = data?.interview_questions && typeof data.interview_questions === "object"
@@ -1662,7 +1750,7 @@
 
       let normalized = {
         basic: normalizeQuestionItems(rawQ.basic, "Easy"),
-        intermediate: normalizeQuestionItems(rawQ.intermediate, "Midum"),
+        intermediate: normalizeQuestionItems(rawQ.intermediate, "Medium"),
         advanced: normalizeQuestionItems(rawQ.advanced, "Hard"),
       };
 
@@ -1682,17 +1770,21 @@
 
     function formatQuestionsAsPlainText() {
       const allOrdered = getFlattenedOrderedQuestions(activeInterviewQuestions);
+      const filtered = allOrdered.filter(item =>
+        matchesQuestionDifficultyFilter(item, selectedQuestionDifficulty)
+      );
+      const targetList = filtered.length ? filtered : allOrdered;
       const lines = [
-        `Interview Questions — ${activeInterviewCandidateName || "Candidate"}`,
+        `Interview Questions — ${activeInterviewCandidateName || "Candidate"} (${selectedQuestionDifficulty})`,
         "========================================",
       ];
 
-      if (!allOrdered.length) {
+      if (!targetList.length) {
         lines.push("", "(None)");
         return lines.join("\n");
       }
 
-      allOrdered.forEach((item, index) => {
+      targetList.forEach((item, index) => {
         lines.push("", `${index + 1}. [${item.difficulty} | ${item.skill}] ${item.question}`);
         lines.push(`   Why ask this? ${item.why_ask}`);
       });
@@ -1703,6 +1795,17 @@
     async function copyInterviewQuestions() {
       const plainText = formatQuestionsAsPlainText();
       const copyBtn = document.getElementById("copyQuestionsBtn");
+      const defaultLabel = "Copy Questions";
+
+      const setTempLabel = (label) => {
+        if (!copyBtn) return;
+        copyBtn.innerText = label;
+        if (copyButtonTimer) clearTimeout(copyButtonTimer);
+        copyButtonTimer = setTimeout(() => {
+          copyBtn.innerText = defaultLabel;
+          copyButtonTimer = null;
+        }, 1600);
+      };
 
       try {
         if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1715,27 +1818,15 @@
           document.execCommand("copy");
           document.body.removeChild(tempArea);
         }
-
-        if (copyBtn) {
-          const original = copyBtn.innerText;
-          copyBtn.innerText = "Copied!";
-          setTimeout(() => {
-            copyBtn.innerText = original || "Copy Questions";
-          }, 1600);
-        }
+        setTempLabel("Copied!");
       } catch {
-        if (copyBtn) {
-          copyBtn.innerText = "Copy Failed";
-          setTimeout(() => {
-            copyBtn.innerText = "Copy Questions";
-          }, 1600);
-        }
+        setTempLabel("Copy Failed");
       }
     }
 
     function getRowTier(row) {
-      const score = Number(row.match_score ?? 0);
-      const threshold = Number(row.threshold_used ?? 70);
+      const score = safeNumber(row.match_score, 0);
+      const threshold = safeNumber(row.threshold_used, 70);
       const mediumFloor = Math.max(0, threshold - 20);
       if (score >= threshold) return "Strong";
       if (score >= mediumFloor) return "Medium";
@@ -1760,15 +1851,18 @@
       document.getElementById("resExp").innerText = data.experience_summary || "";
       document.getElementById("resFeedback").innerText = data.ai_feedback || "";
 
-      const isPass = data.status === "PASS";
+      const scoreNum = Math.max(0, Math.min(100, safeNumber(data.match_score, 0)));
+      const thresholdNum = Math.max(0, Math.min(100, safeNumber(data.threshold_used, 70)));
+      const isPass = data.status ? data.status === "PASS" : scoreNum >= thresholdNum;
+      const effectiveTier = data.tier || getRowTier({ ...data, match_score: scoreNum, threshold_used: thresholdNum });
+
       const badge = document.getElementById("resStatusBadge");
-      badge.innerText = data.status || "N/A";
+      badge.innerText = isPass ? "PASS" : "REJECT";
       badge.className = isPass
         ? "px-4 py-1.5 rounded-full text-sm font-bold bg-emerald-100 text-emerald-800"
         : "px-4 py-1.5 rounded-full text-sm font-bold bg-rose-100 text-rose-800";
 
       const tierBadge = document.getElementById("resTierBadge");
-      const effectiveTier = data.tier || getRowTier(data);
       if (effectiveTier) {
         const tierStyles = {
           Strong: "bg-emerald-50 text-emerald-700 border border-emerald-200",
@@ -1782,21 +1876,28 @@
         tierBadge.classList.add("hidden");
       }
 
-      const scoreNum = Number(data.match_score ?? 0);
-      const thresholdNum = Number(data.threshold_used ?? 70);
       document.getElementById("resScoreText").innerText = `${scoreNum}% (Threshold: ${thresholdNum}%)`;
       const bar = document.getElementById("resScoreBar");
-      bar.style.width = `${Math.max(0, Math.min(100, scoreNum))}%`;
-      bar.className = `h-3 rounded-full transition-all duration-500 ${isPass ? "bg-emerald-500" : "bg-rose-500"}`;
+      bar.style.width = `${scoreNum}%`;
+      bar.className = `h-3 rounded-full transition-all duration-500 ${
+        effectiveTier === "Strong"
+          ? "bg-emerald-500"
+          : effectiveTier === "Medium"
+          ? "bg-amber-500"
+          : "bg-rose-500"
+      }`;
+
+      const matchedClean = normalizeSkillChips(data.matched_skills);
+      const missingClean = normalizeSkillChips(data.missing_skills);
 
       const matchedContainer = document.getElementById("resMatchedSkills");
-      matchedContainer.innerHTML = (data.matched_skills || []).length
-        ? data.matched_skills.map(s => `<span class="px-2.5 py-1 rounded-md text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">${escapeHtml(s)}</span>`).join("")
+      matchedContainer.innerHTML = matchedClean.length
+        ? matchedClean.map(s => `<span class="px-2.5 py-1 rounded-md text-xs font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">${escapeHtml(s)}</span>`).join("")
         : `<span class="text-xs text-slate-400">None detected</span>`;
 
       const missingContainer = document.getElementById("resMissingSkills");
-      missingContainer.innerHTML = (data.missing_skills || []).length
-        ? data.missing_skills.map(s => `<span class="px-2.5 py-1 rounded-md text-xs font-medium bg-rose-50 text-rose-700 border border-rose-200">${escapeHtml(s)}</span>`).join("")
+      missingContainer.innerHTML = missingClean.length
+        ? missingClean.map(s => `<span class="px-2.5 py-1 rounded-md text-xs font-medium bg-rose-50 text-rose-700 border border-rose-200">${escapeHtml(s)}</span>`).join("")
         : `<span class="text-xs text-slate-400">None missing</span>`;
 
       renderInterviewQuestionsSection(data);
@@ -1814,7 +1915,8 @@
 
         if (filterVal === "ALL") return true;
         if (filterVal === "PASS" || filterVal === "REJECT") {
-          return row.status === filterVal;
+          const rowStatus = row.status || (safeNumber(row.match_score, 0) >= safeNumber(row.threshold_used, 70) ? "PASS" : "REJECT");
+          return rowStatus === filterVal;
         }
         return getRowTier(row) === filterVal;
       });
@@ -1837,7 +1939,7 @@
           const existing = uniqueMap.get(personKey);
           existing.scan_count += 1;
 
-          if (Number(row.match_score ?? 0) > Number(existing.match_score ?? 0)) {
+          if (safeNumber(row.match_score, 0) > safeNumber(existing.match_score, 0)) {
             const count = existing.scan_count;
             uniqueMap.set(personKey, {
               ...row,
@@ -1881,7 +1983,10 @@
       const scope = document.getElementById("downloadScope")?.value || "ALL";
       let sourceRows = getFilteredHistoryRows();
       if (scope === "PASS" || scope === "REJECT") {
-        sourceRows = sourceRows.filter(r => r.status === scope);
+        sourceRows = sourceRows.filter(r => {
+          const status = r.status || (safeNumber(r.match_score, 0) >= safeNumber(r.threshold_used, 70) ? "PASS" : "REJECT");
+          return status === scope;
+        });
       }
 
       const uniqueCandidates = deduplicateUniqueCandidates(sourceRows);
@@ -1907,13 +2012,13 @@
         c.candidate_name,
         c.job_title,
         c.experience_summary || "N/A",
-        `${c.match_score}%`,
-        c.status,
+        `${safeNumber(c.match_score, 0)}%`,
+        c.status || (safeNumber(c.match_score, 0) >= safeNumber(c.threshold_used, 70) ? "PASS" : "REJECT"),
         c.tier,
-        (c.matched_skills || []).join("; ") || "None",
-        (c.missing_skills || []).join("; ") || "None",
+        normalizeSkillChips(c.matched_skills).join("; ") || "None",
+        normalizeSkillChips(c.missing_skills).join("; ") || "None",
         c.scan_count,
-        new Date(c.created_at).toLocaleDateString(),
+        formatScanDate(c.created_at),
       ]);
 
       const scopeSlug = scope === "ALL" ? "unique-candidates" : `unique-${scope.toLowerCase()}-candidates`;
@@ -1954,14 +2059,19 @@
           `RESUME ATS REPORT (${scopeSlug.toUpperCase()})`,
           `Total Unique Candidates: ${uniqueCandidates.length}`,
           "==================================================",
-          ...uniqueCandidates.map((c, idx) => [
-            `${idx + 1}. ${c.candidate_name} — ${c.match_score}% (${c.status} | ${c.tier})`,
-            `   Role: ${c.job_title} | Experience: ${c.experience_summary || "N/A"} | Scans: ${c.scan_count}`,
-            `   Matched Skills: ${(c.matched_skills || []).join(", ") || "None"}`,
-            `   Missing Skills: ${(c.missing_skills || []).join(", ") || "None"}`,
-            `   Date: ${new Date(c.created_at).toLocaleDateString()}`,
-            "--------------------------------------------------",
-          ].join("\n")),
+          ...uniqueCandidates.map((c, idx) => {
+            const matched = normalizeSkillChips(c.matched_skills).join(", ") || "None";
+            const missing = normalizeSkillChips(c.missing_skills).join(", ") || "None";
+            const status = c.status || (safeNumber(c.match_score, 0) >= safeNumber(c.threshold_used, 70) ? "PASS" : "REJECT");
+            return [
+              `${idx + 1}. ${c.candidate_name} — ${safeNumber(c.match_score, 0)}% (${status} | ${c.tier})`,
+              `   Role: ${c.job_title} | Experience: ${c.experience_summary || "N/A"} | Scans: ${c.scan_count}`,
+              `   Matched Skills: ${matched}`,
+              `   Missing Skills: ${missing}`,
+              `   Date: ${formatScanDate(c.created_at)}`,
+              "--------------------------------------------------",
+            ].join("\n");
+          }),
         ].join("\n");
         triggerDownload(lines, `${scopeSlug}.txt`, "text/plain;charset=utf-8;");
         return;
@@ -2007,25 +2117,31 @@
         return;
       }
 
-      tbody.innerHTML = visibleHistoryRows.map((r, idx) => `
-        <tr onclick="inspectHistoryRowByIndex(${idx})" class="hover:bg-slate-50 cursor-pointer">
-          <td class="py-3 px-3 font-medium text-slate-900">${escapeHtml(r.candidate_name)}</td>
-          <td class="py-3 px-3 text-slate-600">${escapeHtml(r.job_title)}</td>
-          <td class="py-3 px-3 text-xs text-slate-700 max-w-xs">${escapeHtml(r.experience_summary || "N/A")}</td>
-          <td class="py-3 px-3 font-bold">${escapeHtml(r.match_score)}%</td>
-          <td class="py-3 px-3">
-            <span class="px-2.5 py-0.5 rounded-full text-xs font-bold ${r.status === "PASS" ? "bg-emerald-100 text-emerald-800" : "bg-rose-100 text-rose-800"}">
-              ${escapeHtml(r.status)}
-            </span>
-          </td>
-          <td class="py-3 px-3 text-xs text-emerald-700 max-w-xs truncate">${escapeHtml((r.matched_skills || []).join(", "))}</td>
-          <td class="py-3 px-3 text-xs text-rose-700 max-w-xs truncate">${escapeHtml((r.missing_skills || []).join(", "))}</td>
-          <td class="py-3 px-3 text-xs text-slate-400">${escapeHtml(new Date(r.created_at).toLocaleDateString())}</td>
-          <td class="py-3 px-3" onclick="event.stopPropagation()">
-            <button type="button" onclick="deleteScan(${Number(r.id)})" class="text-xs text-rose-600 hover:underline font-medium">Delete</button>
-          </td>
-        </tr>
-      `).join("");
+      tbody.innerHTML = visibleHistoryRows.map((r, idx) => {
+        const matchedText = normalizeSkillChips(r.matched_skills).join(", ") || "None";
+        const missingText = normalizeSkillChips(r.missing_skills).join(", ") || "None";
+        const statusText = r.status || (safeNumber(r.match_score, 0) >= safeNumber(r.threshold_used, 70) ? "PASS" : "REJECT");
+
+        return `
+          <tr onclick="inspectHistoryRowByIndex(${Number(idx)})" class="hover:bg-slate-50 cursor-pointer">
+            <td class="py-3 px-3 font-medium text-slate-900">${escapeHtml(r.candidate_name)}</td>
+            <td class="py-3 px-3 text-slate-600">${escapeHtml(r.job_title)}</td>
+            <td class="py-3 px-3 text-xs text-slate-700 max-w-xs">${escapeHtml(r.experience_summary || "N/A")}</td>
+            <td class="py-3 px-3 font-bold">${escapeHtml(safeNumber(r.match_score, 0))}%</td>
+            <td class="py-3 px-3">
+              <span class="px-2.5 py-0.5 rounded-full text-xs font-bold ${statusText === "PASS" ? "bg-emerald-100 text-emerald-800" : "bg-rose-100 text-rose-800"}">
+                ${escapeHtml(statusText)}
+              </span>
+            </td>
+            <td class="py-3 px-3 text-xs text-emerald-700 max-w-xs truncate">${escapeHtml(matchedText)}</td>
+            <td class="py-3 px-3 text-xs text-rose-700 max-w-xs truncate">${escapeHtml(missingText)}</td>
+            <td class="py-3 px-3 text-xs text-slate-400 whitespace-nowrap">${escapeHtml(formatScanDate(r.created_at))}</td>
+            <td class="py-3 px-3" onclick="event.stopPropagation()">
+              <button type="button" onclick="deleteScan(${Number(r.id)})" class="text-xs text-rose-600 hover:underline font-medium">Delete</button>
+            </td>
+          </tr>
+        `;
+      }).join("");
     }
 
     async function deleteScan(scanId) {
@@ -2038,6 +2154,10 @@
           method: "DELETE",
           headers: { Authorization: `Bearer ${token}` },
         });
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || "Failed to delete scan");
         await loadHistory();
@@ -2056,6 +2176,10 @@
           method: "DELETE",
           headers: { Authorization: `Bearer ${token}` },
         });
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || "Failed to delete history");
         setResultSliderItems([], 0);
@@ -2072,7 +2196,7 @@
       const token = localStorage.getItem("ats_token");
 
       if (!token) {
-        showHistoryError("Session token missing. Please log in again.");
+        handleUnauthorized("Session token missing. Please log in again.");
         return;
       }
 
@@ -2085,6 +2209,10 @@
         const res = await fetch(`${API_BASE}/history`, {
           headers: { Authorization: `Bearer ${token}` },
         });
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
         const data = await res.json().catch(() => ({}));
         if (!res.ok) {
           throw new Error(data.detail || `Failed to load history (${res.status})`);

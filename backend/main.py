@@ -1,8 +1,10 @@
 ﻿from __future__ import annotations
 
+import ast
 import hashlib
 import hmac
 import inspect
+import json
 import os
 import re
 import shutil
@@ -42,10 +44,10 @@ if str(BASE_DIR) not in sys.path:
 
 load_dotenv(BASE_DIR / ".env")
 
-RULESET_VERSION = "ats-deterministic-4.0.0"
-
 try:
+    import backend.analyzer as analyzer_module
     from backend.analyzer import (
+        RULESET_VERSION,
         _reconcile_skills,
         evaluate_resume,
         evaluate_resumes_batch,
@@ -68,7 +70,9 @@ try:
     from backend.interview_questions import generate_jd_questions
     from backend.models import ResumeScan, User
 except ImportError:
+    import analyzer as analyzer_module
     from analyzer import (
+        RULESET_VERSION,
         _reconcile_skills,
         evaluate_resume,
         evaluate_resumes_batch,
@@ -117,10 +121,18 @@ ensure_interview_questions_column(engine)
 
 app = FastAPI(title="Resume ATS Screening API")
 
+_cors_env = [
+    origin.strip()
+    for origin in os.getenv("CORS_ALLOW_ORIGINS", "").split(",")
+    if origin.strip()
+]
+_allow_origins = _cors_env or ["*"]
+_allow_credentials = False if _allow_origins == ["*"] else True
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_allow_origins,
+    allow_credentials=_allow_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -256,26 +268,134 @@ def call_batch_analyzer(
 
 
 # ============================================================
-# SKILL RECONCILIATION
+# SKILL RECONCILIATION & SANITIZATION
 # ============================================================
 
+_PROSE_NOISE_WORDS = frozenset({
+    "stays", "stay", "compatible", "supportable", "across", "applications",
+    "systems", "remediation", "analyses", "analysis", "ensure", "ensuring",
+    "responsible", "ability", "familiarity", "delivering", "maintaining",
+    "building", "supporting", "working", "including", "notifications",
+    "information", "services", "solutions", "platform",
+})
+
+
+def _flatten_skill_values(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        out: list[str] = []
+        for item in value:
+            out.extend(_flatten_skill_values(item))
+        return out
+
+    text = str(value).strip()
+    if not text:
+        return []
+
+    if (text.startswith("[") and text.endswith("]")) or (text.startswith("(") and text.endswith(")")):
+        for loader in (ast.literal_eval, json.loads):
+            try:
+                candidate = text.replace("'", '"') if loader is json.loads else text
+                parsed = loader(candidate)
+                if isinstance(parsed, (list, tuple, set)):
+                    return _flatten_skill_values(list(parsed))
+            except Exception:
+                continue
+        text = text[1:-1]
+
+    return [text]
+
+
+def _is_structural_skill_noise(label: str, lookup: dict[str, str]) -> bool:
+    cleaned = re.sub(r"\s+", " ", label.strip(" \t\r\n\"'`[]()-–—")).lower()
+    if not cleaned:
+        return True
+    if cleaned in lookup:
+        return False
+    if re.search(r"[!?;:]", cleaned) or (cleaned.endswith(".") and len(cleaned.split()) >= 2):
+        return True
+    if len(cleaned) > 40:
+        return True
+    words = re.findall(r"[a-z0-9+#.]+", cleaned)
+    if not words or len(words) > 4:
+        return True
+    if any(w in _PROSE_NOISE_WORDS for w in words):
+        return True
+    if len(cleaned) <= 2 and cleaned not in lookup:
+        return True
+    return False
+
+
+def sanitize_skill_items(raw_items: Any, lookup: Optional[dict[str, str]] = None) -> list[str]:
+    alias_lookup = lookup or _build_default_alias_lookup()
+    cleaned: list[str] = []
+    seen: set[str] = set()
+
+    for token in _flatten_skill_values(raw_items):
+        label = re.sub(r"\s+", " ", str(token).strip(" \t\r\n\"'`[]()-–—"))
+        if not label or _is_structural_skill_noise(label, alias_lookup):
+            continue
+        key = re.sub(r"[^a-z0-9+#]+", "", label.lower())
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(label)
+
+    return cleaned
+
+
+def _build_default_alias_lookup() -> dict[str, str]:
+    lookup: dict[str, str] = {}
+    for attr_name in (
+        "SKILL_ALIAS_LOOKUP",
+        "ALIAS_LOOKUP",
+        "SKILL_ALIASES",
+        "CANONICAL_SKILL_ALIASES",
+    ):
+        candidate = getattr(analyzer_module, attr_name, None)
+        if isinstance(candidate, dict):
+            for k, v in candidate.items():
+                key = str(k).strip().lower()
+                val = str(k).strip() if isinstance(v, (list, tuple, set)) else str(v).strip()
+                if key and val:
+                    lookup.setdefault(key, val)
+    return lookup
+
+
 def reconcile_result_skills(result: dict) -> tuple[list[str], list[str]]:
-    raw_matched = list(result.get("matched_skills", []) or [])
-    raw_missing = list(
-        set(result.get("missing_skills", []) or [])
-        | set(result.get("missing_mandatory_skills", []) or [])
-        | set(result.get("missing_preferred_skills", []) or [])
+    alias_lookup = _build_default_alias_lookup()
+    raw_matched = sanitize_skill_items(result.get("matched_skills", []) or [], alias_lookup)
+    raw_missing = sanitize_skill_items(
+        list(result.get("missing_skills", []) or [])
+        + list(result.get("missing_mandatory_skills", []) or []),
+        alias_lookup,
     )
 
-    matched, missing = _reconcile_skills(raw_matched, raw_missing)
+    sig = inspect.signature(_reconcile_skills)
+    positional_params = [
+        p for p in sig.parameters.values()
+        if p.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+    ]
 
-    matched_list = sorted(set(matched)) if isinstance(matched, list) else []
-    matched_set = set(matched_list)
-    missing_list = sorted(
-        set(item for item in (missing or []) if item not in matched_set)
-    )
+    if len(positional_params) >= 3:
+        matched, missing = _reconcile_skills(raw_matched, raw_missing, alias_lookup)
+    else:
+        matched, missing = _reconcile_skills(raw_matched, raw_missing)
 
-    return matched_list, missing_list
+    matched_list = sanitize_skill_items(matched, alias_lookup)
+    matched_set = {item.lower() for item in matched_list}
+    missing_list = [
+        item for item in sanitize_skill_items(missing, alias_lookup)
+        if item.lower() not in matched_set
+    ]
+
+    dedup_matched = {m.lower(): m for m in matched_list}
+    dedup_missing = {m.lower(): m for m in missing_list if m.lower() not in dedup_matched}
+    return sorted(dedup_matched.values()), sorted(dedup_missing.values())
 
 
 # ============================================================
@@ -465,6 +585,9 @@ def ensure_scan_has_questions(
                     if norm:
                         existing_norm[level].append(norm)
 
+    if _has_any_questions(existing_norm) and not persist:
+        return existing_norm
+
     jd_items = []
     try:
         jd_items = call_with_supported_arguments(
@@ -621,11 +744,14 @@ def compute_scan_fingerprint(
     resume_text: str,
     jd_text: str,
     ruleset_version: str = RULESET_VERSION,
+    threshold: int = 70,
 ) -> str:
     norm_resume = _normalize_text_for_fingerprint(resume_text)
     norm_jd = _normalize_text_for_fingerprint(jd_text)
     payload = (
-        f"{norm_jd}\n<|DOC_SEP|>\n{norm_resume}\n<|RULESET|>\n{ruleset_version}"
+        f"{norm_jd}\n<|DOC_SEP|>\n{norm_resume}"
+        f"\n<|THRESHOLD|>\n{int(threshold)}"
+        f"\n<|RULESET|>\n{ruleset_version}"
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
@@ -665,6 +791,7 @@ def find_cached_scan(
     file_text_cache: dict[str, str],
     *,
     bypass_cache: bool = False,
+    threshold: int = 70,
 ) -> Optional[ResumeScan]:
     if bypass_cache:
         return None
@@ -680,6 +807,13 @@ def find_cached_scan(
     )
 
     for previous in previous_scans:
+        stored_version = getattr(previous, "ruleset_version", None)
+        if stored_version and stored_version != RULESET_VERSION:
+            continue
+
+        if getattr(previous, "threshold_used", None) is not None and int(previous.threshold_used) != int(threshold):
+            continue
+
         if _normalize_text_for_fingerprint(previous.jd_text or "") != norm_target_jd:
             continue
 
@@ -694,6 +828,8 @@ def find_cached_scan(
             previous_fingerprint = compute_scan_fingerprint(
                 file_text_cache[path],
                 previous.jd_text or "",
+                ruleset_version=RULESET_VERSION,
+                threshold=int(threshold),
             )
             if previous_fingerprint == fingerprint:
                 return previous
@@ -719,17 +855,19 @@ def build_scan_record_from_result(
         raise ValueError("Analyzer returned an invalid result.")
 
     matched_skills, missing_skills = reconcile_result_skills(result)
-    matched_set = set(matched_skills)
 
-    all_reqs = result.get("all_requirements")
-    if isinstance(all_reqs, list) and len(all_reqs) > 0:
-        req_set = {str(r).strip().lower() for r in all_reqs if str(r).strip()}
-        total_reqs = len(req_set)
-        score = int(round((len(matched_set) / total_reqs) * 100.0)) if total_reqs else 0
-    else:
+    if result.get("match_score") is not None:
         try:
-            score = int(round(float(result.get("match_score", 0))))
+            score = int(round(float(result["match_score"])))
         except (ValueError, TypeError):
+            score = 0
+    else:
+        all_reqs = result.get("all_requirements")
+        matched_set = {s.lower() for s in matched_skills}
+        if isinstance(all_reqs, list) and len(all_reqs) > 0:
+            req_set = {str(r).strip().lower() for r in all_reqs if str(r).strip()}
+            score = int(round((len(matched_set & req_set) / len(req_set)) * 100.0)) if req_set else 0
+        else:
             score = 0
 
     score = max(0, min(100, score))
@@ -746,38 +884,49 @@ def build_scan_record_from_result(
         result.get("ai_feedback")
         or result.get("recruiter_summary")
         or ""
-    )
+    ).strip()
     extra_notes: list[str] = []
-    if result.get("missing_mandatory_skills"):
-        extra_notes.append(
-            "Mandatory gaps: " + ", ".join(result["missing_mandatory_skills"])
-        )
-    if result.get("missing_preferred_skills"):
-        extra_notes.append(
-            "Preferred gaps: " + ", ".join(result["missing_preferred_skills"])
-        )
-    if result.get("other_requirements"):
-        extra_notes.append(
-            "Role/degree/tenure checks: " + ", ".join(result["other_requirements"])
-        )
-    if extra_notes and "Mandatory gaps:" not in feedback:
-        feedback = f"{feedback} ({' | '.join(extra_notes)})".strip()
+    if result.get("missing_mandatory_skills") and "mandatory gaps:" not in feedback.lower():
+        extra_notes.append("Mandatory gaps: " + ", ".join(result["missing_mandatory_skills"]))
+    if result.get("missing_preferred_skills") and "preferred gaps:" not in feedback.lower():
+        extra_notes.append("Preferred gaps: " + ", ".join(result["missing_preferred_skills"]))
+    if result.get("other_requirements") and "degree/tenure" not in feedback.lower():
+        extra_notes.append("Role/degree/tenure checks: " + ", ".join(result["other_requirements"]))
+    if result.get("jd_warnings") and "jd warnings:" not in feedback.lower():
+        extra_notes.append("JD warnings: " + "; ".join(result["jd_warnings"]))
+    if result.get("low_jd_coverage") and "low jd coverage" not in feedback.lower():
+        cov = result.get("jd_coverage", 0.0)
+        extra_notes.append(f"Low JD coverage ({cov}); review unmapped requirements manually")
+    if result.get("adjacent_skills") and "adjacent overlap" not in feedback.lower():
+        adj_parts = [
+            f"{k} (via {', '.join(v)})"
+            for k, v in result["adjacent_skills"].items()
+            if v
+        ]
+        if adj_parts:
+            extra_notes.append("Adjacent overlap: " + ", ".join(adj_parts))
+    if extra_notes:
+        feedback = f"{feedback} ({' | '.join(extra_notes)})".strip() if feedback else " | ".join(extra_notes)
 
-    return ResumeScan(
-        user_id=user_id,
-        candidate_name=result.get("candidate_name") or "Unknown Candidate",
-        job_title=result.get("job_title") or "Target Role",
-        resume_file_path=resume_path,
-        jd_text=final_jd_text,
-        match_score=score,
-        threshold_used=effective_threshold,
-        matched_skills=matched_skills,
-        missing_skills=missing_skills,
-        experience_summary=result.get("experience_summary", ""),
-        status=status_label,
-        ai_feedback=feedback,
-        interview_questions=questions,
-    )
+    record_kwargs: dict[str, Any] = {
+        "user_id": user_id,
+        "candidate_name": result.get("candidate_name") or "Unknown Candidate",
+        "job_title": result.get("job_title") or "Target Role",
+        "resume_file_path": resume_path,
+        "jd_text": final_jd_text,
+        "match_score": score,
+        "threshold_used": effective_threshold,
+        "matched_skills": matched_skills,
+        "missing_skills": missing_skills,
+        "experience_summary": result.get("experience_summary", ""),
+        "status": status_label,
+        "ai_feedback": feedback,
+        "interview_questions": questions,
+    }
+    if hasattr(ResumeScan, "ruleset_version"):
+        record_kwargs["ruleset_version"] = RULESET_VERSION
+
+    return ResumeScan(**record_kwargs)
 
 
 def build_scan_record_from_cache(
@@ -790,6 +939,46 @@ def build_scan_record_from_cache(
     resume_text: Optional[str] = None,
     role: str = "recruiter",
 ) -> ResumeScan:
+    cached_matched, cached_missing = reconcile_result_skills({
+        "matched_skills": cached_scan.matched_skills or [],
+        "missing_skills": cached_scan.missing_skills or [],
+    })
+
+    if cached_matched or cached_missing:
+        score = max(0, min(100, int(round(float(cached_scan.match_score or 0)))))
+        status_label = "PASS" if score >= max(0, min(100, int(pass_threshold))) else "REJECT"
+        if role == "recruiter":
+            questions = sanitize_interview_questions(cached_scan.interview_questions)
+            if not _has_any_questions(questions):
+                questions = _safe_generate_interview_questions(
+                    resume_text=resume_text or "",
+                    jd_text=final_jd_text,
+                    matched_skills=cached_matched,
+                    missing_skills=cached_missing,
+                    job_title=cached_scan.job_title or "Target Role",
+                )
+        else:
+            questions = {"basic": [], "intermediate": [], "advanced": []}
+
+        record_kwargs: dict[str, Any] = {
+            "user_id": user_id,
+            "candidate_name": cached_scan.candidate_name or "Unknown Candidate",
+            "job_title": cached_scan.job_title or "Target Role",
+            "resume_file_path": resume_path,
+            "jd_text": final_jd_text,
+            "match_score": score,
+            "threshold_used": max(0, min(100, int(pass_threshold))),
+            "matched_skills": cached_matched,
+            "missing_skills": cached_missing,
+            "experience_summary": cached_scan.experience_summary or "",
+            "status": status_label,
+            "ai_feedback": cached_scan.ai_feedback or "",
+            "interview_questions": questions,
+        }
+        if hasattr(ResumeScan, "ruleset_version"):
+            record_kwargs["ruleset_version"] = RULESET_VERSION
+        return ResumeScan(**record_kwargs)
+
     if not resume_text:
         source_path = resume_path if os.path.exists(resume_path) else cached_scan.resume_file_path
         if not source_path or not os.path.exists(source_path):
@@ -802,23 +991,21 @@ def build_scan_record_from_cache(
         filename=os.path.basename(resume_path),
         pass_threshold=pass_threshold,
     )
-
     matched, missing = reconcile_result_skills(result)
     result["matched_skills"] = matched
     result["missing_skills"] = missing
 
-    if role == "recruiter":
-        questions = _safe_generate_interview_questions(
+    questions = (
+        _safe_generate_interview_questions(
             resume_text=resume_text,
             jd_text=final_jd_text,
             matched_skills=matched,
             missing_skills=missing,
             job_title=result.get("job_title", "Target Role"),
         )
-        if not _has_any_questions(questions):
-            questions = sanitize_interview_questions(cached_scan.interview_questions)
-    else:
-        questions = {"basic": [], "intermediate": [], "advanced": []}
+        if role == "recruiter"
+        else {"basic": [], "intermediate": [], "advanced": []}
+    )
 
     return build_scan_record_from_result(
         result=result,
@@ -839,18 +1026,23 @@ def serialize_scan_response(
     pass_threshold: Optional[int] = None,
     filename: Optional[str] = None,
     questions_override: Optional[dict[str, list[dict[str, str]]]] = None,
+    *,
+    role: str = "recruiter",
 ) -> dict:
     matched_skills, missing_skills = reconcile_result_skills({
         "matched_skills": scan_record.matched_skills or [],
         "missing_skills": scan_record.missing_skills or [],
     })
 
-    threshold = (
+    raw_threshold = (
         scan_record.threshold_used
         if pass_threshold is None and getattr(scan_record, "threshold_used", None) is not None
         else (70 if pass_threshold is None else pass_threshold)
     )
-    threshold = max(0, min(100, int(threshold)))
+    try:
+        threshold = max(0, min(100, int(raw_threshold)))
+    except (TypeError, ValueError):
+        threshold = 70
 
     try:
         score = int(round(float(scan_record.match_score or 0)))
@@ -858,11 +1050,12 @@ def serialize_scan_response(
         score = 0
     score = max(0, min(100, score))
 
-    questions = (
-        questions_override
-        if questions_override is not None
-        else sanitize_interview_questions(scan_record.interview_questions)
-    )
+    if role != "recruiter":
+        questions = {"basic": [], "intermediate": [], "advanced": []}
+    elif questions_override is not None:
+        questions = sanitize_interview_questions(questions_override)
+    else:
+        questions = sanitize_interview_questions(scan_record.interview_questions)
 
     payload = {
         "id": scan_record.id,
@@ -877,6 +1070,7 @@ def serialize_scan_response(
         "tier": classify_candidate_tier(score, threshold),
         "ai_feedback": scan_record.ai_feedback,
         "interview_questions": questions,
+        "ruleset_version": getattr(scan_record, "ruleset_version", RULESET_VERSION),
         "created_at": (
             scan_record.created_at.isoformat()
             if scan_record.created_at
@@ -1080,7 +1274,7 @@ def forgot_password(req: ForgotPasswordRequest, db: Session = Depends(get_db)):
             },
             expires_delta=timedelta(minutes=PASSWORD_RESET_EXPIRE_MINUTES),
         )
-        frontend_url = os.getenv("PASSWORD_RESET_URL", "http://127.0.0.1:8000/").strip()
+        frontend_url = os.getenv("PASSWORD_RESET_URL", "http://127.0.0.1:8001/").strip()
         reset_url = f"{frontend_url}#reset_token={quote(reset_token)}"
         _send_password_reset_email(user.email, reset_url)
 
@@ -1218,7 +1412,12 @@ def scan_resume(
         resume_path = save_uploaded_file(resume_file, UPLOAD_DIR)
         resume_text = extract_uploaded_text(resume_path)
 
-        fingerprint = compute_scan_fingerprint(resume_text, final_jd_text)
+        fingerprint = compute_scan_fingerprint(
+            resume_text,
+            final_jd_text,
+            ruleset_version=RULESET_VERSION,
+            threshold=pass_threshold,
+        )
         file_text_cache = {resume_path: resume_text}
 
         cached_scan = find_cached_scan(
@@ -1228,6 +1427,7 @@ def scan_resume(
             fingerprint,
             file_text_cache,
             bypass_cache=bypass_cache,
+            threshold=pass_threshold,
         )
 
         if cached_scan:
@@ -1283,6 +1483,7 @@ def scan_resume(
             scan_record,
             pass_threshold,
             filename=resume_file.filename,
+            role=current_user.role or "recruiter",
         )
     except HTTPException:
         db.rollback()
@@ -1347,7 +1548,12 @@ def scan_resumes_bulk(
                 resume_text = extract_uploaded_text(resume_path)
                 file_text_cache[resume_path] = resume_text
 
-                fingerprint = compute_scan_fingerprint(resume_text, final_jd_text)
+                fingerprint = compute_scan_fingerprint(
+                    resume_text,
+                    final_jd_text,
+                    ruleset_version=RULESET_VERSION,
+                    threshold=pass_threshold,
+                )
                 cached_scan = find_cached_scan(
                     db,
                     current_user.id,
@@ -1355,6 +1561,7 @@ def scan_resumes_bulk(
                     fingerprint,
                     file_text_cache,
                     bypass_cache=bypass_cache,
+                    threshold=pass_threshold,
                 )
 
                 entry = {
@@ -1442,6 +1649,7 @@ def scan_resumes_bulk(
                     scan_record,
                     pass_threshold,
                     filename=filename,
+                    role=current_user.role or "recruiter",
                 )
                 grouped[item["tier"]].append(item)
 
@@ -1500,18 +1708,18 @@ def get_history(
         questions = (
             ensure_scan_has_questions(scan, db, persist=False)
             if current_user.role == "recruiter"
-            else sanitize_interview_questions(scan.interview_questions)
+            else {"basic": [], "intermediate": [], "advanced": []}
         )
         payload.append(
             serialize_scan_response(
                 scan,
                 pass_threshold=scan.threshold_used,
                 questions_override=questions,
+                role=current_user.role or "recruiter",
             )
         )
 
     return payload
-
 
 
 @app.delete("/history/{scan_id}")
@@ -1527,8 +1735,10 @@ def delete_history_item(
     if current_user.role != "recruiter" and scan.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized to delete this scan")
 
+    file_path = scan.resume_file_path
     db.delete(scan)
     db.commit()
+    cleanup_resume_file_if_unused(file_path, db)
     return {"deleted": True, "id": scan_id}
 
 
@@ -1541,6 +1751,9 @@ def clear_history(
     if current_user.role != "recruiter":
         query = query.filter(ResumeScan.user_id == current_user.id)
 
+    paths = [row[0] for row in query.with_entities(ResumeScan.resume_file_path).all() if row[0]]
     deleted_count = query.delete(synchronize_session=False)
     db.commit()
+    for path in set(paths):
+        cleanup_resume_file_if_unused(path, db)
     return {"deleted_count": deleted_count}
