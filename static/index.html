@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KRISHIV ATS Checker</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header>
+  <div class="brand"><b>ATS</b><h1>KRISHIV Resume Screening &amp; Skill Matcher</h1></div>
+  <div class="user"><span id="whoami"></span><button type="button" class="soft" id="logout" hidden>Logout</button></div>
+</header>
+
+<main id="app" hidden>
+  <div class="top">
+    <section class="card">
+      <h2>1. Upload Resume(s) &amp; Job Description</h2>
+      <label for="cvfile">Upload Resume(s) (.pdf, .docx, .txt)</label>
+      <input type="file" id="cvfile" accept=".pdf,.docx,.txt" multiple>
+      <p class="hint">Select 1 resume for single screening or multiple resumes for Strong / Medium / Weak ranking.</p>
+      <div class="between jdhead">
+        <label>Job Description Input Mode (.pdf, .docx, .txt)</label>
+        <div class="seg"><button type="button" id="tab-paste" class="on">Paste Text</button><button type="button" id="tab-upload">Upload File</button></div>
+      </div>
+      <textarea id="jd" aria-label="Job description" placeholder="Paste the full job description and required skills here..."></textarea>
+      <div id="jdbox" hidden>
+        <input type="file" id="jdfile" accept=".pdf,.docx,.txt" multiple aria-label="Job description files">
+        <p class="hint">Allowed formats: .pdf, .docx, .txt (you can select many)</p>
+      </div>
+      <div class="between slider"><label for="threshold">Minimum Passing Score Threshold</label><strong id="tval">61%</strong></div>
+      <input type="range" id="threshold" min="1" max="100" value="61">
+      <button type="button" class="primary wide" id="go">Analyze &amp; Compare Resume</button>
+      <p id="err" role="alert"></p>
+    </section>
+    <section class="card" id="result" aria-live="polite"></section>
+  </div>
+  <div id="questions"></div>
+  <div id="board"></div>
+  <div id="history"></div>
+  <div id="improve"></div>
+</main>
+
+<div id="auth" hidden>
+  <form class="card authcard" id="aform" novalidate>
+    <div class="authtabs" id="atabs"><button type="button" id="t-login">Login</button><button type="button" id="t-signup">Sign Up</button></div>
+    <p id="amsg" role="alert"></p>
+    <h2 id="rtitle">Reset your password</h2>
+    <p id="rtext"></p>
+    <label data-for="signup">Full Name<input id="aname" autocomplete="name" placeholder="e.g., Priya Sharma"></label>
+    <label data-for="login signup">Account Role<select id="arole"><option value="recruiter">Recruiter / HR (View all candidate scans)</option><option value="candidate">Candidate (View my own scans)</option></select></label>
+    <label data-for="login signup reset">Email<input id="aemail" type="email" autocomplete="email" placeholder="you@example.com"></label>
+    <label data-for="login signup newpass"><span data-for="login signup">Password</span><span class="pw"><input id="apass" type="password" autocomplete="current-password" placeholder="••••••••"><button type="button" id="ashow" aria-label="Show password"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.6-6.5 10-6.5S22 12 22 12s-3.6 6.5-10 6.5S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button></span></label>
+    <input id="apass2" type="password" data-for="newpass" autocomplete="new-password" placeholder="Confirm new password" aria-label="Confirm new password">
+    <button class="primary wide" id="asubmit">Login</button>
+    <button type="button" class="text" id="aforgot" data-for="login">Forgot password?</button>
+    <button type="button" class="text" id="aback" data-for="reset newpass">Back to login</button>
+    <div class="or" data-for="login signup">OR</div>
+    <div id="agoogle" data-for="login signup"></div>
+  </form>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://accounts.google.com/gsi/client" async></script>
+<script src="helpers.js"></script>
+<script src="app.js"></script>
+<script src="auth.js"></script>
+</body>
+</html>
