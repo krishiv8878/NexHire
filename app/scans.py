@@ -1,3 +1,4 @@
+import re
 import time
 from datetime import datetime
 
@@ -53,16 +54,20 @@ def screen(data: Screen, user=Depends(current_user)):
     work = engine.work_history(r["text"])
     name = engine.candidate_name(r["text"], data.file)
     exp = engine.experience_label(work)
+    found = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", r["text"])
+    email = found.group() if found else ""
     with database.connect() as db:
+        old = db.execute("SELECT emailed FROM scans WHERE user_id=? AND report_id=? AND file=?",
+                         (user["id"], r["id"], data.file)).fetchone()
         db.execute("DELETE FROM scans WHERE user_id=? AND report_id=? AND file=?",
                    (user["id"], r["id"], data.file))
         scan_id = db.execute(
             "INSERT INTO scans (user_id, report_id, name, role, experience, score, threshold,"
-            " matched, missing, file, created) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            " matched, missing, file, created, email, emailed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (user["id"], r["id"], name, role, exp, r["kw"], data.threshold,
              ", ".join(k["name"] for k in r["matched"]),
              ", ".join(k["name"] for k in r["missing"]),
-             data.file, int(time.time()))).lastrowid
+             data.file, int(time.time()), email, old["emailed"] if old else 0)).lastrowid
     return {"r": r, "scan_id": scan_id, "name": name, "role": role, "exp": exp, "work": work}
 
 
@@ -73,7 +78,9 @@ def record(row) -> dict:
             "score": row["score"], "level": "High" if passed else "Mid" if medium else "Low",
             "status": "PASS" if passed else "REJECT", "matched": row["matched"],
             "missing": row["missing"], "file": row["file"],
-            "date": datetime.fromtimestamp(row["created"]).strftime("%d/%m/%Y")}
+            "date": datetime.fromtimestamp(row["created"]).strftime("%d/%m/%Y"),
+            "day": datetime.fromtimestamp(row["created"]).strftime("%Y-%m-%d"),
+            "email": row["email"], "emailed": bool(row["emailed"])}
 
 
 def scope(user):

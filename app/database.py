@@ -38,6 +38,13 @@ CREATE TABLE IF NOT EXISTS scans (
     created INTEGER NOT NULL,
     UNIQUE (user_id, report_id, file)
 );
+CREATE TABLE IF NOT EXISTS jds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created INTEGER NOT NULL
+);
 """
 
 
@@ -59,3 +66,7 @@ def init():
         columns = [c["name"] for c in db.execute("PRAGMA table_info(users)")]
         if "role" not in columns:  # databases made by the earlier version
             db.execute("ALTER TABLE users ADD COLUMN role TEXT")
+        columns = [c["name"] for c in db.execute("PRAGMA table_info(scans)")]
+        if "email" not in columns:
+            db.execute("ALTER TABLE scans ADD COLUMN email TEXT NOT NULL DEFAULT ''")
+            db.execute("ALTER TABLE scans ADD COLUMN emailed INTEGER NOT NULL DEFAULT 0")

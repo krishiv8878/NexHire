@@ -2,7 +2,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import auth, config, database, scans
+from . import auth, config, database, extras, scans
 
 database.init()
 app = FastAPI(title="KRISHIV ATS Checker")
@@ -25,4 +25,5 @@ async def protect(request: Request, call_next):
 
 app.include_router(auth.router)
 app.include_router(scans.router)
+app.include_router(extras.router)
 app.mount("/", StaticFiles(directory=config.BASE / "static", html=True), name="static")

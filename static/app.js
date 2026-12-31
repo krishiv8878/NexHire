@@ -1,6 +1,6 @@
 (function(){
 var $=function(id){return document.getElementById(id)};
-var batch=[],history=[],current=null,mine=true,busy=false;
+var batch=[],history=[],current=null,mine=true,busy=false,picked=[],saved=[];
 
 /* ---------- small helpers ---------- */
 function el(tag,attrs,kids){
@@ -62,6 +62,16 @@ function downloadRow(list,base){
   return el('div',{class:'row tools'},[el('span',{class:'sub'},'Download report:')].concat([['CSV','csv'],['Excel','xlsx'],['Text','txt'],['Word','docx']].map(function(f){return btn(f[0],function(){exportList(list(),f[1],base)})})));
 }
 
+/* ---------- where each skill was found ---------- */
+function evidence(it){
+  var list=it.r.matched.filter(function(k){return k.line});
+  if(!list.length)return el('div');
+  return el('details',{class:'viewer evidence'},[el('summary',{},'Where each matched skill was found ('+list.length+')')].concat(list.map(function(k){
+    var other=k.skill&&k.found!==k.name;
+    return el('div',{class:'proof'},[el('b',{},label(k.name)),other?el('span',{class:'sub'},' written as "'+k.found+'"'):'',el('p',{},k.line)]);
+  })));
+}
+
 /* ---------- screening result ---------- */
 function gaps(it){
   var pref=[],rest=[],on=false;
@@ -74,7 +84,7 @@ function gaps(it){
   it.r.missing.forEach(function(k){var forms=k.skill?k.forms:[k.name];out[count(P,forms)&&!count(R,forms)?'pref':'must'].push(k.name)});
   return out;
 }
-var UPPER={aks:'AKS',waf:'WAF',sql:'SQL',aws:'AWS',gcp:'GCP','ci/cd':'CI/CD',nsg:'NSG',rbac:'RBAC',dns:'DNS',vpn:'VPN',itil:'ITIL',sla:'SLA',etl:'ETL',devops:'DevOps','azure devops':'Azure DevOps',postgresql:'PostgreSQL',appsec:'AppSec'};
+var UPPER={adf:'ADF','azure data factory':'Azure Data Factory',ssis:'SSIS',ssrs:'SSRS','sql server':'SQL Server',aks:'AKS',waf:'WAF',sql:'SQL',aws:'AWS',gcp:'GCP','ci/cd':'CI/CD',nsg:'NSG',rbac:'RBAC',dns:'DNS',vpn:'VPN',itil:'ITIL',sla:'SLA',etl:'ETL',devops:'DevOps','azure devops':'Azure DevOps',postgresql:'PostgreSQL',appsec:'AppSec'};
 function label(n){return UPPER[n]||n.replace(/\b[a-z]/g,function(c){return c.toUpperCase()})}
 function summary(it){
   var l=level(it.r.kw),g=gaps(it),w=it.work;
@@ -120,6 +130,7 @@ function drawResult(){
     el('div',{class:'between'},[el('span',{},'Skills & Role Match Score'),el('span',{},it.r.kw+'% (Threshold: '+threshold()+'%)')]),
     el('div',{class:'bar'},bar),
     el('p',{class:'label good'},'MATCHED SKILLS'),chips(it.r.matched,'good'),
+    evidence(it),
     el('p',{class:'label bad'},'MISSING SKILLS'),chips(it.r.missing,'bad'),
     summary(it),
     el('p',{class:'hint'},'Pass or reject comes from keyword matching only. Read the resume before deciding.'),
@@ -212,8 +223,60 @@ var drawRows=function(){};
 function buildHistory(){
   var q=el('input',{type:'text',id:'search','aria-label':'Search candidates',placeholder:'Search by candidate name or target role...'});
   var filter=el('select',{id:'filter','aria-label':'Show'},options([['all','All Candidates'],['PASS','Passed'],['REJECT','Rejected']]));
-  var holder=el('div');
-  function visible(){var s=q.value.toLowerCase();return history.filter(function(h){return inGroup(h,filter.value)&&(h.name+' '+h.role).toLowerCase().indexOf(s)>=0})}
+  var holder=el('div'),mailBox=el('div');
+  var roles=el('select',{id:'frole'}),min=el('input',{type:'number',id:'fmin',min:'0',max:'100',placeholder:'Any'}),from=el('input',{type:'date',id:'ffrom'}),to=el('input',{type:'date',id:'fto'});
+  function visible(){
+    var s=q.value.toLowerCase().trim();
+    return history.filter(function(h){
+      return inGroup(h,filter.value)&&(h.name+' '+h.role).toLowerCase().indexOf(s)>=0&&(!roles.value||h.role===roles.value)
+        &&(min.value===''||h.score>=+min.value)&&(!from.value||h.day>=from.value)&&(!to.value||h.day<=to.value);
+    });
+  }
+  function fillRoles(){
+    var keep=roles.value,list=history.map(function(h){return h.role}).filter(function(r,i,a){return r&&a.indexOf(r)===i}).sort();
+    roles.textContent='';roles.append.apply(roles,options([['','All job roles']].concat(list.map(function(r){return [r,r]}))));
+    roles.value=list.indexOf(keep)>=0?keep:'';
+  }
+  function field(text,input){return el('label',{},[text,input])}
+  var clearF=btn('Clear filters',function(){q.value=roles.value=min.value=from.value=to.value='';filter.value='all';drawRows()},'soft');
+  var mail=btn('Email Selected (0)',function(){writeMail()},'primary');mail.id='mail';
+  function count_(){picked=picked.filter(function(id){return history.some(function(h){return h.id===id})});mail.textContent='Email Selected ('+picked.length+')';mail.disabled=!picked.length;mail.hidden=mine}
+  function writeMail(){
+    var chosen=history.filter(function(h){return picked.indexOf(h.id)>=0});
+    if(chosen.length>25){say('Select 25 candidates or fewer at a time.');return}
+    say('');mailBox.textContent='';
+    var seen={},rows=chosen.map(function(h){
+      var tick=el('input',{type:'checkbox','aria-label':'Send to '+h.name}),addr=el('input',{type:'email','aria-label':'Email of '+h.name,placeholder:'Email address not found in resume'});
+      addr.value=h.email;tick.checked=!h.emailed&&!seen[h.email.toLowerCase()];
+      var repeat=!!seen[h.email.toLowerCase()];if(h.email)seen[h.email.toLowerCase()]=true;
+      return {h:h,tick:tick,addr:addr,node:el('div',{class:'to'},[tick,el('span',{},[el('b',{},h.name),el('span',{class:'sub'},' '+h.score+'%'+(h.status==='PASS'?'':' · below threshold')+(h.emailed?' · already emailed':'')+(repeat?' · same email as above':''))]),addr])};
+    });
+    var subject=el('input',{type:'text',id:'msubject'}),body=el('textarea',{id:'mbody'}),note=el('p',{class:'sub',id:'mnote'}),preview=el('pre');
+    subject.value='You have been shortlisted for {role}';
+    body.value='Dear {name},\n\nThank you for applying for {role}. We are pleased to tell you that you have been shortlisted.\n\nPlease reply to this email with the days and times you are free for an interview.\n\nKind regards,\nHiring Team';
+    function show(){var h=chosen[0];preview.textContent=('Subject: '+subject.value+'\n\n'+body.value).split('{name}').join(h.name).split('{role}').join(h.role||'the role')}
+    subject.oninput=body.oninput=show;show();
+    var armed=false,send=btn('Send emails',async function(){
+      var list=rows.filter(function(r){return r.tick.checked});
+      if(!list.length){note.textContent='Tick at least one candidate.';return}
+      if(list.some(function(r){return !r.addr.value.trim()||!r.addr.checkValidity()})){note.textContent='Enter a valid email address for every ticked candidate.';return}
+      if(!armed){armed=true;send.textContent='Confirm: send '+list.length+(list.length===1?' email':' emails');return}
+      send.disabled=true;note.textContent='Sending…';
+      try{
+        var r=await api('/api/shortlist',{method:'POST',body:{recipients:list.map(function(x){return {scan_id:x.h.id,email:x.addr.value.trim()}}),subject:subject.value,message:body.value}});
+        note.textContent='Sent: '+r.sent.length+'.'+(r.failed.length?' Not sent: '+r.failed.join(', ')+'.':'');
+        picked=picked.filter(function(id){return r.sent.indexOf(id)<0});
+        rows.forEach(function(x){if(r.sent.indexOf(x.h.id)>=0)x.tick.checked=false});
+        await refreshHistory();
+      }catch(e){note.textContent=e.message}
+      armed=false;send.disabled=false;send.textContent='Send emails';
+    },'primary');
+    rows.forEach(function(r){r.tick.onchange=function(){armed=false;send.textContent='Send emails'}});
+    mailBox.append(el('div',{class:'mailbox'},[el('h3',{},'Review shortlist email'),el('p',{class:'sub'},'Nothing is sent until you press Send and confirm. {name} and {role} are filled in for each person.')]
+      .concat(rows.map(function(r){return r.node}),[field('Subject',subject),field('Message',body),el('p',{class:'label'},'PREVIEW (first candidate)'),preview,
+      el('div',{class:'row'},[send,btn('Close',function(){mailBox.textContent=''})]),note])));
+    mailBox.scrollIntoView({behavior:'smooth'});
+  }
   var group=el('select',{id:'group','aria-label':'Candidate group'},options([['current','All Unique (Current Filter)'],['PASS','Passed only'],['REJECT','Rejected only']]));
   var panel=el('div',{class:'menu-panel',id:'menu'},[el('p',{class:'sub'},'Candidate Group (Unique Only)'),group,el('p',{class:'label'},'CHOOSE FILE FORMAT')].concat([['CSV Spreadsheet (.csv)','csv'],['Excel Workbook (.xlsx)','xlsx'],['Notepad Text (.txt)','txt'],['Word Document (.docx)','docx']].map(function(f){
     return btn(f[0],function(){
@@ -228,18 +291,21 @@ function buildHistory(){
   document.addEventListener('focusin',function(e){if(!menu.contains(e.target))panel.hidden=true});
   document.addEventListener('keydown',function(e){if(e.key==='Escape')panel.hidden=true});
   drawRows=function(){
-    holder.textContent='';var list=visible();
+    fillRoles();count_();holder.textContent='';var list=visible();
     if(!list.length){holder.append(el('p',{class:'empty'},history.length?'No candidate matches this search.':'Screened candidates will be listed here.'));return}
-    holder.append(el('div',{class:'scroll'},el('table',{},[el('thead',{},el('tr',{},['Candidate','Target Role','Work Experience','Score','Status','Matched Skills','Missing Skills','Date','Action'].map(function(h){return el('th',{},h)}))),
+    holder.append(el('div',{class:'scroll'},el('table',{},[el('thead',{},el('tr',{},(mine?[]:['Select']).concat(['Candidate','Target Role','Work Experience','Score','Status','Matched Skills','Missing Skills','Date','Action']).map(function(h){return el('th',{},h)}))),
       el('tbody',{},list.map(function(h){
-        return el('tr',{},[el('td',{},el('b',{},h.name)),el('td',{},h.role),el('td',{},h.exp),el('td',{},el('b',{},h.score+'%')),el('td',{},badge(h.status,passed(h)?'good':'bad')),
-          el('td',{class:'skills g',title:h.matched},h.matched||'none'),el('td',{class:'skills b',title:h.missing},h.missing||'none'),el('td',{class:'sub'},h.date),el('td',{},confirmBtn('Delete',function(){removeScans([h.id])}))]);
+        var tick=el('input',{type:'checkbox','aria-label':'Select '+h.name});tick.checked=picked.indexOf(h.id)>=0;
+        tick.onchange=function(){if(tick.checked)picked.push(h.id);else picked=picked.filter(function(id){return id!==h.id});mailBox.textContent='';count_()};
+        return el('tr',{},(mine?[]:[el('td',{class:'pick'},tick)]).concat([el('td',{},[el('b',{},h.name),h.emailed?el('div',{class:'sub'},'Emailed'):'']),el('td',{},h.role),el('td',{},h.exp),el('td',{},el('b',{},h.score+'%')),el('td',{},badge(h.status,passed(h)?'good':'bad')),
+          el('td',{class:'skills g',title:h.matched},h.matched||'none'),el('td',{class:'skills b',title:h.missing},h.missing||'none'),el('td',{class:'sub'},h.date),el('td',{},confirmBtn('Delete',function(){removeScans([h.id])}))]));
       }))])));
   };
-  q.oninput=function(){drawRows()};filter.onchange=function(){drawRows()};
+  [q,min,from,to].forEach(function(n){n.oninput=function(){drawRows()}});filter.onchange=roles.onchange=function(){drawRows()};
   $('history').append(el('section',{class:'card'},[
-    el('div',{class:'between'},[el('h2',{},'Previous Screened Candidates'),el('div',{class:'row'},[btn('Refresh',refreshHistory,'soft'),menu,confirmBtn('Delete History',function(){removeScans(history.map(function(h){return h.id}))})])]),
-    el('div',{class:'search'},[q,filter]),holder]));
+    el('div',{class:'between'},[el('h2',{},'Previous Screened Candidates'),el('div',{class:'row'},[btn('Refresh',refreshHistory,'soft'),mail,menu,confirmBtn('Delete History',function(){removeScans(history.map(function(h){return h.id}))})])]),
+    el('div',{class:'search'},[q,filter]),
+    el('div',{class:'filters'},[field('Job role',roles),field('Minimum score',min),field('From date',from),field('To date',to),clearF]),holder,mailBox]));
   drawRows();
 }
 
@@ -289,12 +355,76 @@ function mode(upload){
   $('tab-upload').className=upload?'on':'';$('tab-paste').className=upload?'':'on';
   $('jd').hidden=upload;$('jdbox').hidden=!upload;
 }
-function clearForm(){$('cvfile').value='';$('jdfile').value='';$('jd').value=''}
+function clearForm(){$('cvfile').value='';$('jdfile').value='';$('jd').value='';$('saved').value='';$('deljd').hidden=true;$('jdnote').textContent=''}
 async function readFile(file){
-  var form=new FormData();form.append('file',file);
-  try{return (await api('/api/extract',{method:'POST',body:form})).text}
-  catch(e){throw new Error(file.name+': '+e.message)}
+  var image=/\.(png|jpe?g)$/i.test(file.name);
+  try{
+    if(file.size>5*1024*1024)throw new Error('Each file must be 5 MB or smaller.');
+    if(!image){
+      var form=new FormData();form.append('file',file);
+      try{return (await api('/api/extract',{method:'POST',body:form})).text}
+      catch(e){if(!(/\.pdf$/i.test(file.name)&&/scanned image/.test(e.message)))throw e}
+    }
+    return await ocr(file,image);
+  }catch(e){throw new Error(file.name+': '+e.message)}
 }
+/* scanned resumes: the text is read from the picture here in the browser */
+var OCR='https://cdn.jsdelivr.net/npm/';
+function loadScript(src){
+  return new Promise(function(ok,fail){
+    var s=el('script',{src:src});s.onload=ok;s.onerror=function(){s.remove();fail(new Error('The scan reader could not be downloaded. Check your internet connection.'))};document.head.append(s);
+  });
+}
+async function ocr(file,image){
+  $('go').textContent='Reading scanned file '+file.name+'… (can take a minute)';
+  if(!window.Tesseract)await loadScript(OCR+'tesseract.js@5.1.1/dist/tesseract.min.js');
+  var pages=[];
+  if(image)pages.push(file);
+  else{
+    var doc=await pdfjsLib.getDocument({data:await file.arrayBuffer()}).promise;
+    for(var p=1;p<=Math.min(doc.numPages,5);p++){
+      var page=await doc.getPage(p),v=page.getViewport({scale:2}),c=el('canvas');c.width=v.width;c.height=v.height;
+      await page.render({canvasContext:c.getContext('2d'),viewport:v}).promise;pages.push(c);
+    }
+  }
+  var worker=await Tesseract.createWorker('eng'),text='';
+  try{for(var i=0;i<pages.length;i++)text+=(await worker.recognize(pages[i])).data.text+'\n'}
+  finally{await worker.terminate()}
+  if(text.trim().length<40)throw new Error('No readable text found in this scan. Try a clearer copy.');
+  return text.slice(0,60000);
+}
+
+/* ---------- saved job descriptions ---------- */
+async function refreshJds(keep){
+  try{saved=await api('/api/jds')}catch(e){say(e.message);return}
+  var list=$('saved');list.textContent='';
+  list.append.apply(list,options([['',saved.length?'Choose a saved job description ('+saved.length+')':'No saved job descriptions yet']].concat(saved.map(function(j){return [j.id,j.title]}))));
+  list.value=keep||'';$('deljd').hidden=!list.value;
+}
+async function saveJd(){
+  say('');$('jdnote').textContent='';
+  var upload=$('jd').hidden,files=Array.from($('jdfile').files),list=[];
+  try{
+    if(upload){
+      if(!files.length)throw new Error('Choose a job description file first.');
+      for(var i=0;i<files.length;i++)list.push({text:await readFile(files[i]),file:files[i].name});
+    }else list.push({text:$('jd').value,file:''});
+    if(list.some(function(x){return clean(x.text).length<100}))throw new Error('Paste the full job description before saving it.');
+    var last;for(var k=0;k<list.length;k++)last=await api('/api/jds',{method:'POST',body:list[k]});
+    await refreshJds(last.id);$('jdnote').textContent=list.length>1?'Saved '+list.length+' job descriptions.':(last.new?'Saved: ':'Already saved: ')+last.title;
+  }catch(e){say(e.message)}
+  $('go').textContent='Analyze & Compare Resume';
+}
+$('saved').onchange=function(){
+  var j=saved.filter(function(x){return String(x.id)===$('saved').value})[0];$('deljd').hidden=!j;$('jdnote').textContent='';
+  if(j){mode(false);$('jd').value=j.text}
+};
+$('savejd').onclick=saveJd;
+$('deljd').onclick=function(){
+  var b=$('deljd');if(b.textContent!=='Confirm?'){b.textContent='Confirm?';return}
+  api('/api/jds/'+$('saved').value,{method:'DELETE'}).then(function(){b.textContent='Delete';$('jd').value='';refreshJds()},function(e){say(e.message)});
+};
+$('deljd').onblur=function(){$('deljd').textContent='Delete'};
 async function analyze(){
   if(busy)return;say('');
   var cvs=Array.from($('cvfile').files),upload=$('jd').hidden,jdFiles=Array.from($('jdfile').files),pasted=$('jd').value;
@@ -331,5 +461,5 @@ $('tab-upload').onclick=function(){mode(true)};
 $('threshold').oninput=function(){$('tval').textContent=threshold()+'%';if(current){drawResult();drawBoard()}};
 $('go').onclick=analyze;
 buildHistory();drawResult();
-window.ATS={start:function(onlyMine){mine=onlyMine;refreshHistory()}};
+window.ATS={start:function(onlyMine){mine=onlyMine;picked=[];refreshHistory();refreshJds()}};
 })();

@@ -1,9 +1,7 @@
 import hashlib
 import hmac
 import secrets
-import smtplib
 import time
-from email.message import EmailMessage
 from typing import Literal
 from urllib.parse import urlparse
 
@@ -13,6 +11,7 @@ from google.oauth2 import id_token
 from pydantic import BaseModel, Field
 
 from . import config, database
+from .mailer import send_mail
 
 router = APIRouter(prefix="/api/auth")
 SESSION_SECONDS = 7 * 24 * 3600
@@ -194,15 +193,8 @@ def send_reset(email: str, link: str):
     if not config.SMTP_HOST:
         print(f"\n[password reset] {email}: {link}\n")
         return
-    message = EmailMessage()
-    message["Subject"] = "Reset your KRISHIV ATS password"
-    message["From"] = config.MAIL_FROM
-    message["To"] = email
-    message.set_content(f"Open this link within 30 minutes to set a new password:\n{link}")
-    with smtplib.SMTP(config.SMTP_HOST, config.SMTP_PORT, timeout=20) as server:
-        server.starttls()
-        server.login(config.SMTP_USER, config.SMTP_PASSWORD)
-        server.send_message(message)
+    send_mail(email, "Reset your KRISHIV ATS password",
+              f"Open this link within 30 minutes to set a new password:\n{link}")
 
 
 @router.post("/forgot")

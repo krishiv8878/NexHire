@@ -12,7 +12,9 @@ Python (FastAPI) backend, HTML/CSS/JavaScript frontend, SQLite database.
     │   ├── auth.py           sign up, login, Google, password reset
     │   ├── scans.py          upload, screening, history
     │   ├── engine.py         scoring rules
-    │   └── extract.py        reads PDF, DOCX and TXT
+    │   ├── extract.py        reads PDF, DOCX and TXT
+    │   ├── extras.py         saved job descriptions, shortlist emails
+    │   └── mailer.py         sends email
     ├── static/               frontend
     │   ├── index.html
     │   ├── styles.css
@@ -34,7 +36,7 @@ Windows (PowerShell):
     python -m venv .venv
     .venv\Scripts\python -m pip install -r requirements.txt
     copy .env.example .env
-    .venv\Scripts\python -m uvicorn app.main:app --reload
+    .venv\Scripts\python -m uvicorn app.main:app --reload --port 8080
 
 Mac or Linux:
 
@@ -42,9 +44,9 @@ Mac or Linux:
     python3 -m venv .venv
     .venv/bin/pip install -r requirements.txt
     cp .env.example .env
-    .venv/bin/uvicorn app.main:app --reload
+    .venv/bin/uvicorn app.main:app --reload --port 8080
 
-Open http://localhost:8000 and sign up.
+Open http://localhost:8080 and sign up.
 
 ## Recruiter / HR account
 
@@ -54,10 +56,18 @@ Sign up first, then run (check that the person really owns that email):
 
 Log in again and choose "Recruiter / HR". Recruiters see and can delete all scans.
 
+## Features added
+
+- Skill synonyms (Postgres = PostgreSQL, ADF = Azure Data Factory). The list is `SKILLS` in `app/engine.py`.
+- Scanned PDFs, JPG and PNG are read in the browser (tesseract.js, downloaded when first used; first 5 pages).
+- Saved job descriptions.
+- Search and filters in Previous Screened Candidates.
+- Shortlist emails: approved recruiters only, needs the SMTP settings.
+
 ## Google login
 
 1. Google Cloud Console > APIs & Services > Credentials > Create OAuth client ID > Web application.
-2. Authorised JavaScript origins: add `http://localhost` and `http://localhost:8000`.
+2. Authorised JavaScript origins: add `http://localhost` and `http://localhost:8080`.
 3. Put the client ID in `.env` as `GOOGLE_CLIENT_ID` and restart.
 
 ## Password reset

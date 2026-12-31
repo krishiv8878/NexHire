@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>KRISHIV ATS Checker</title>
-<link rel="stylesheet" href="styles.css?v=4">
+<link rel="stylesheet" href="styles.css?v=5">
 </head>
 <body>
 <header>
@@ -16,8 +16,8 @@
   <div class="top">
     <section class="card">
       <h2>1. Upload Resume(s) &amp; Job Description</h2>
-      <label for="cvfile">Upload Resume(s) (.pdf, .docx, .txt)</label>
-      <input type="file" id="cvfile" accept=".pdf,.docx,.txt" multiple>
+      <label for="cvfile">Upload Resume(s) (.pdf, .docx, .txt, scanned .jpg/.png)</label>
+      <input type="file" id="cvfile" accept=".pdf,.docx,.txt,.png,.jpg,.jpeg" multiple>
       <p class="hint">Select 1 resume for single screening or multiple resumes for Strong / Medium / Weak ranking.</p>
       <div class="between jdhead">
         <label>Job Description Input Mode (.pdf, .docx, .txt)</label>
@@ -28,6 +28,12 @@
         <input type="file" id="jdfile" accept=".pdf,.docx,.txt" multiple aria-label="Job description files">
         <p class="hint">Allowed formats: .pdf, .docx, .txt (you can select many)</p>
       </div>
+      <div class="savedrow">
+        <select id="saved" aria-label="Saved job descriptions"></select>
+        <button type="button" class="soft" id="savejd">Save JD</button>
+        <button type="button" class="text danger" id="deljd" hidden>Delete</button>
+      </div>
+      <p class="hint" id="jdnote" role="status"></p>
       <div class="between slider"><label for="threshold">Minimum Passing Score Threshold</label><strong id="tval">61%</strong></div>
       <input type="range" id="threshold" min="1" max="100" value="61">
       <button type="button" class="primary wide" id="go">Analyze &amp; Compare Resume</button>
@@ -64,8 +70,8 @@
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://accounts.google.com/gsi/client" async></script>
-<script src="helpers.js?v=4"></script>
-<script src="app.js?v=4"></script>
-<script src="auth.js?v=4"></script>
+<script src="helpers.js?v=5"></script>
+<script src="app.js?v=5"></script>
+<script src="auth.js?v=5"></script>
 </body>
 </html>

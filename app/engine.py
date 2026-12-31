@@ -4,20 +4,20 @@ import re
 import unicodedata
 from datetime import date
 
-ENGINE_VERSION = "1.3"
+ENGINE_VERSION = "1.4"
 
 SKILLS = [s.split("|") for s in (
-    'javascript|js,typescript,python,java,c++,c#,golang,php,ruby,swift,kotlin,html|html5,'
+    'javascript|js|ecmascript,typescript,python,java,c++,c#,golang,php,ruby,swift,kotlin,html|html5,'
     'css|css3,react|reactjs|react.js,angular,vue|vue.js,node.js|nodejs|node,'
-    'express.js|expressjs,django,flask,spring boot,.net|dotnet,laravel,sql,mysql,'
-    'postgresql|postgres,mongodb,redis,oracle,nosql,aws|amazon web services,azure,'
-    'gcp|google cloud,docker,kubernetes,jenkins,git,github,ci/cd,linux,terraform,'
-    'rest api|rest apis|restful,graphql,microservices,machine learning,deep learning,'
-    'artificial intelligence,data analysis|data analytics,data science,data visualization,'
-    'statistics,pandas,numpy,tensorflow,pytorch,nlp,power bi|powerbi,tableau,excel,spark,hadoop,'
+    'express.js|expressjs,django,flask,spring boot,.net|dotnet|asp.net,laravel,sql,mysql,'
+    'postgresql|postgres|postgre sql,mongodb|mongo db|mongo,redis,oracle,nosql,aws|amazon web services,azure,'
+    'gcp|google cloud|google cloud platform,docker,kubernetes|k8s,jenkins,git,github,ci/cd|cicd|ci-cd|continuous integration|continuous delivery|continuous deployment,linux,terraform,'
+    'rest api|rest apis|restful|restful api|restful apis|rest services,graphql,microservices,machine learning|ml,deep learning,'
+    'artificial intelligence|ai,data analysis|data analytics,data science,data visualization,'
+    'statistics,pandas,numpy,tensorflow,pytorch,nlp|natural language processing,power bi|powerbi,tableau,excel,spark|apache spark|pyspark,hadoop,'
     'etl,agile,scrum,jira,project management,product management,stakeholder management,testing,'
     'unit testing,selenium,automation,debugging,cybersecurity,networking,cloud computing,devops,'
-    'system design,data structures,algorithms,oop|object oriented,figma,adobe xd,photoshop,'
+    'system design,data structures,algorithms,oop|object oriented|object-oriented|object oriented programming,figma,adobe xd,photoshop,'
     'illustrator,ui design,ux design,user research,wireframing,prototyping,seo,sem,'
     'google analytics,google ads,content marketing,digital marketing,social media,'
     'email marketing,copywriting,branding,market research,crm,salesforce,hubspot,'
@@ -43,6 +43,10 @@ SKILLS = [s.split("|") for s in (
     'patching,identity and access management|iam,encryption,firewall|firewalls,dns,ssl|tls,vpn,'
     'expressroute,defender for cloud,microsoft sentinel,security,containers|container,sonarqube,'
     'appsec|application security,network security,azure defender|microsoft defender,'
+    'azure data factory|adf,azure data lake|adls|adls gen2|azure data lake storage|data lake,'
+    'databricks|azure databricks,azure synapse|synapse|synapse analytics,delta lake,unity catalog,snowflake,'
+    'airflow|apache airflow,sql server|mssql|ms sql,ssis|sql server integration services,ssrs,'
+    'infrastructure as code|iac,virtual machines|virtual machine|azure vm|azure vms,elasticsearch|elastic search,'
     'communication,leadership,teamwork,problem solving|problem-solving,time management,'
     'critical thinking,collaboration,presentation,mentoring'
 ).split(",")]
@@ -123,8 +127,14 @@ def words(text: str) -> list[str]:
 
 def keywords(jd: str) -> list[dict]:
     out, used = [], set()
+    # "Azure Data Factory" is one skill, so it does not also ask for "Azure" by itself
+    azure_products = [f for forms in SKILLS for f in forms if f.startswith("azure ")]
     for forms in SKILLS:
-        n = count(jd, forms)
+        text = jd
+        if forms[0] == "azure":
+            for product in azure_products:
+                text = text.replace(product, " ")
+        n = count(text, forms)
         if n:
             out.append({"name": forms[0], "forms": forms, "count": n,
                         "weight": 4 if n > 1 else 3, "skill": True})
@@ -191,6 +201,23 @@ def fnv(text: str) -> str:
     return f"{h:08X}"
 
 
+def add_evidence(matched: list[dict], lines: list[dict]):
+    """Note the resume line that proves each matched keyword, and the wording found there."""
+    order = {"experience": 0, "projects": 0, "summary": 1}
+    ranked = sorted(lines, key=lambda l: (order.get(l["section"], 2), len(l["text"].split()) < 6))
+    for k in matched:
+        k["line"], k["found"] = "", ""
+        for l in ranked:
+            low = l["text"].lower()
+            if k["skill"]:
+                hit = next((f for f in sorted(k["forms"], key=len, reverse=True) if count(low, [f])), "")
+            else:
+                hit = next((w for w in words(low) if stem(w) == k["stem"]), "")
+            if hit:
+                k["line"], k["found"] = l["text"][:300], hit
+                break
+
+
 def analyze(resume_raw: str, jd_raw: str, title_raw: str = "") -> dict:
     resume, jd_text, title = clean(resume_raw), clean(jd_raw), clean(title_raw).lower()
     low, jd = resume.lower(), jd_text.lower()
@@ -208,6 +235,7 @@ def analyze(resume_raw: str, jd_raw: str, title_raw: str = "") -> dict:
             matched.append(k)
         else:
             missing.append(k)
+    add_evidence(matched, lines)
     missing.sort(key=lambda k: (-k["weight"], k["name"]))
 
     if not title:
