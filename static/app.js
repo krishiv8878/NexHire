@@ -357,41 +357,9 @@ function mode(upload){
 }
 function clearForm(){$('cvfile').value='';$('jdfile').value='';$('jd').value='';$('saved').value='';$('deljd').hidden=true;$('jdnote').textContent=''}
 async function readFile(file){
-  var image=/\.(png|jpe?g)$/i.test(file.name);
-  try{
-    if(file.size>5*1024*1024)throw new Error('Each file must be 5 MB or smaller.');
-    if(!image){
-      var form=new FormData();form.append('file',file);
-      try{return (await api('/api/extract',{method:'POST',body:form})).text}
-      catch(e){if(!(/\.pdf$/i.test(file.name)&&/scanned image/.test(e.message)))throw e}
-    }
-    return await ocr(file,image);
-  }catch(e){throw new Error(file.name+': '+e.message)}
-}
-/* scanned resumes: the text is read from the picture here in the browser */
-var OCR='https://cdn.jsdelivr.net/npm/';
-function loadScript(src){
-  return new Promise(function(ok,fail){
-    var s=el('script',{src:src});s.onload=ok;s.onerror=function(){s.remove();fail(new Error('The scan reader could not be downloaded. Check your internet connection.'))};document.head.append(s);
-  });
-}
-async function ocr(file,image){
-  $('go').textContent='Reading scanned file '+file.name+'… (can take a minute)';
-  if(!window.Tesseract)await loadScript(OCR+'tesseract.js@5.1.1/dist/tesseract.min.js');
-  var pages=[];
-  if(image)pages.push(file);
-  else{
-    var doc=await pdfjsLib.getDocument({data:await file.arrayBuffer()}).promise;
-    for(var p=1;p<=Math.min(doc.numPages,5);p++){
-      var page=await doc.getPage(p),v=page.getViewport({scale:2}),c=el('canvas');c.width=v.width;c.height=v.height;
-      await page.render({canvasContext:c.getContext('2d'),viewport:v}).promise;pages.push(c);
-    }
-  }
-  var worker=await Tesseract.createWorker('eng'),text='';
-  try{for(var i=0;i<pages.length;i++)text+=(await worker.recognize(pages[i])).data.text+'\n'}
-  finally{await worker.terminate()}
-  if(text.trim().length<40)throw new Error('No readable text found in this scan. Try a clearer copy.');
-  return text.slice(0,60000);
+  var form=new FormData();form.append('file',file);
+  try{return (await api('/api/extract',{method:'POST',body:form})).text}
+  catch(e){throw new Error(file.name+': '+e.message)}
 }
 
 /* ---------- saved job descriptions ---------- */

@@ -59,7 +59,6 @@ Log in again and choose "Recruiter / HR". Recruiters see and can delete all scan
 ## Features added
 
 - Skill synonyms (Postgres = PostgreSQL, ADF = Azure Data Factory). The list is `SKILLS` in `app/engine.py`.
-- Scanned PDFs, JPG and PNG are read in the browser (tesseract.js, downloaded when first used; first 5 pages).
 - Saved job descriptions.
 - Search and filters in Previous Screened Candidates.
 - Shortlist emails: approved recruiters only, needs the SMTP settings.
