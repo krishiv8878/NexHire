@@ -5,6 +5,7 @@ import smtplib
 import time
 from email.message import EmailMessage
 from typing import Literal
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, BackgroundTasks, Cookie, HTTPException, Request, Response
 from google.auth.transport import requests as google_requests
@@ -181,6 +182,14 @@ def google_login(data: Google, request: Request, response: Response):
     return {"ok": True}
 
 
+def site_url(request: Request) -> str:
+    """On your own computer, use the address the site is really running on (any port)."""
+    local = ("localhost", "127.0.0.1")
+    if urlparse(config.APP_URL).hostname in local and request.url.hostname in local:
+        return str(request.base_url).rstrip("/")
+    return config.APP_URL
+
+
 def send_reset(email: str, link: str):
     if not config.SMTP_HOST:
         print(f"\n[password reset] {email}: {link}\n")
@@ -207,8 +216,21 @@ def forgot(data: Forgot, request: Request, tasks: BackgroundTasks):
             db.execute("DELETE FROM resets WHERE user_id = ?", (user["id"],))
             db.execute("INSERT INTO resets VALUES (?,?,?)",
                        (digest(token), user["id"], int(time.time()) + 1800))
-            tasks.add_task(send_reset, user["email"], f"{config.APP_URL}/#reset-{token}")
+            tasks.add_task(send_reset, user["email"], f"{site_url(request)}/reset.html#{token}")
     return {"message": "If an account exists, a reset link has been sent."}
+
+
+class Token(BaseModel):
+    token: str = Field(max_length=200)
+
+
+@router.post("/reset-check")
+def reset_check(data: Token, request: Request):
+    limit(request, "reset-check", most=30)
+    with database.connect() as db:
+        row = db.execute("SELECT 1 FROM resets WHERE token = ? AND expires > ?",
+                         (digest(data.token), int(time.time()))).fetchone()
+    return {"valid": bool(row)}
 
 
 @router.post("/reset")

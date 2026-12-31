@@ -128,3 +128,5 @@ summary{font-size:15px}
 @media (max-width:860px){.pair{grid-template-columns:minmax(0,1fr)}}
 /* message box above the login fields */
 #amsg{background:#fef2f2;border-radius:8px;padding:12px 14px;color:#b91c1c}#amsg.ok{background:#ecfdf5;color:var(--good)}
+
+a.text{display:block;color:var(--brand);font-size:14px;text-align:center;text-decoration:none}

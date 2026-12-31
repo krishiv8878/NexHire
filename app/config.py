@@ -12,7 +12,7 @@ if env_file.exists():
             os.environ.setdefault(key.strip(), value.strip())
 
 DB_PATH = os.getenv("DB_PATH", str(BASE / "krishiv.db"))
-APP_URL = os.getenv("APP_URL", "http://localhost:8000").rstrip("/")
+APP_URL = os.getenv("APP_URL", "http://localhost:8080").rstrip("/")
 SECURE_COOKIES = os.getenv("SECURE_COOKIES", "0") == "1"
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 SMTP_HOST = os.getenv("SMTP_HOST", "")
